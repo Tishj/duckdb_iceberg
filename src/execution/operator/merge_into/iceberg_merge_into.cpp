@@ -5,6 +5,7 @@
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "execution/operator/copy_on_write/iceberg_copy_on_write.hpp"
+#include "execution/operator/copy_on_write/iceberg_copy_on_write_operators.hpp"
 #include "execution/operator/iceberg_delete.hpp"
 #include "execution/operator/iceberg_insert.hpp"
 
@@ -27,7 +28,7 @@ PhysicalOperator &IcebergCatalog::PlanCopyOnWriteMergeInto(ClientContext &contex
 		irc_transaction.planning_merge_into = false;
 		throw;
 	}
-	auto merge_rows = make_shared_ptr<IcebergMergeRemovedPositions>();
+	auto &positions = planner.Make<IcebergCopyOnWriteMergePositions>(*merge).Cast<IcebergCopyOnWriteMergePositions>();
 	for (auto &action : merge->Cast<PhysicalMergeInto>().actions) {
 		switch (action->action_type) {
 		case MergeActionType::MERGE_INSERT:
@@ -37,17 +38,17 @@ PhysicalOperator &IcebergCatalog::PlanCopyOnWriteMergeInto(ClientContext &contex
 			// The updated rows are written as new files; the rows they replace are dropped by the rewrite
 			auto &insert = action->op->Cast<IcebergInsert>();
 			insert.merge_action = true;
-			insert.update_delete_op->Cast<IcebergDelete>().copy_on_write_merge_rows = merge_rows;
+			insert.update_delete_op->Cast<IcebergDelete>().copy_on_write_merge_positions = positions;
 			break;
 		}
 		case MergeActionType::MERGE_DELETE:
-			action->op->Cast<IcebergDelete>().copy_on_write_merge_rows = merge_rows;
+			action->op->Cast<IcebergDelete>().copy_on_write_merge_positions = positions;
 			break;
 		default:
 			break;
 		}
 	}
-	return IcebergCopyOnWrite::PlanMerge(context, planner, op, *merge, table, std::move(merge_rows));
+	return IcebergCopyOnWrite::PlanMerge(context, planner, table, positions);
 }
 
 PhysicalOperator &IcebergCatalog::PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner,

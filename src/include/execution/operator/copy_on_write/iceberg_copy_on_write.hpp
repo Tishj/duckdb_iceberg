@@ -9,17 +9,14 @@
 #pragma once
 
 #include "duckdb/execution/physical_operator.hpp"
-#include "duckdb/planner/logical_operator.hpp"
-#include "execution/operator/iceberg_pending_deletes.hpp"
 
 namespace duckdb {
 
+class IcebergCopyOnWriteMergePositions;
 class IcebergTableSchemaVersion;
 class LogicalDelete;
-class LogicalMergeInto;
 class LogicalUpdate;
 class PhysicalPlanGenerator;
-class PhysicalTableScan;
 
 //! A DELETE on a table whose write.delete.mode is copy-on-write rewrites every data file that holds a matching row,
 //! instead of writing delete files. It is planned as
@@ -38,7 +35,7 @@ class PhysicalTableScan;
 //! The paths are long, and the anti join's hash table holds one entry per deleted row, so it holds an 8-byte file
 //! number instead: `dict` numbers the touched files, one row per file. `raw` keeps the path, but the scan produces it
 //! as one value per chunk, which the materialized CTE stores compactly. The join with dict, whose build side becomes a
-//! runtime filter on the keep scan's `filename`, skips the untouched files.
+//! runtime filter on the keep scan's `filename`, can prune untouched files.
 //!
 //! DELETE ... USING can match a row more than once, so `deletee` can hold a position twice. The anti join removes the
 //! row either way, so the number of deleted rows is not counted on `deletee` but on the probe side, where each row
@@ -54,11 +51,9 @@ struct IcebergCopyOnWrite {
 	                                    IcebergTableSchemaVersion &table);
 	static PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
 	                                    IcebergTableSchemaVersion &table);
-	//! A copy-on-write MERGE: raw is the positions its UPDATE and DELETE actions removed (they hand them to
-	//! merge_rows), and it writes only the kept rows; the MERGE writes its new rows itself.
-	static PhysicalOperator &PlanMerge(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
-	                                   PhysicalOperator &merge_plan, IcebergTableSchemaVersion &table,
-	                                   shared_ptr<IcebergMergeRemovedPositions> merge_rows);
+	//! The MERGE writes its new rows itself and supplies the positions its UPDATE and DELETE actions removed.
+	static PhysicalOperator &PlanMerge(ClientContext &context, PhysicalPlanGenerator &planner,
+	                                   IcebergTableSchemaVersion &table, IcebergCopyOnWriteMergePositions &positions);
 };
 
 } // namespace duckdb

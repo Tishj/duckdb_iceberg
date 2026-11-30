@@ -20,6 +20,7 @@
 namespace duckdb {
 
 class PhysicalTableScan;
+class IcebergCopyOnWriteMergePositions;
 class IcebergMergeDeleteCollector;
 struct IcebergMultiFileList;
 
@@ -176,7 +177,7 @@ public:
 	bool merge_action = false;
 	//! In a copy-on-write MERGE: hand the matched rows to the rewrite that runs after the MERGE, instead of writing
 	//! delete files
-	shared_ptr<IcebergMergeRemovedPositions> copy_on_write_merge_rows;
+	optional_ptr<IcebergCopyOnWriteMergePositions> copy_on_write_merge_positions;
 	//! Immutable participant information assigned by MERGE planning.
 	optional_idx merge_delete_action_index;
 	idx_t merge_delete_action_count = 0;

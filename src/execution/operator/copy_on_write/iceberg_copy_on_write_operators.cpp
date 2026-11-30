@@ -1,7 +1,9 @@
 #include "execution/operator/copy_on_write/iceberg_copy_on_write_operators.hpp"
 
 #include "duckdb/common/numeric_utils.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
 #include "catalog/rest/transaction/iceberg_transaction_data.hpp"
 #include "core/deletes/iceberg_delete_data.hpp"
@@ -92,14 +94,14 @@ OperatorResultType IcebergCopyOnWriteRowCounter::Execute(ExecutionContext &conte
 
 const unordered_set<string> &IcebergCopyOnWriteRowCounter::GetFiles() const {
 	if (!op_state) {
-		throw InternalException("Copy-on-write DELETE: the files were read before they were recorded");
+		throw InternalException("Copy-on-write: the files were read before they were recorded");
 	}
 	return op_state->Cast<RowCounterGlobalState>().files;
 }
 
 idx_t IcebergCopyOnWriteRowCounter::GetCount() const {
 	if (!op_state) {
-		throw InternalException("Copy-on-write DELETE: the rows were read before they were counted");
+		throw InternalException("Copy-on-write: the rows were read before they were counted");
 	}
 	return op_state->Cast<RowCounterGlobalState>().count.load();
 }
@@ -144,53 +146,75 @@ string IcebergCopyOnWriteLineageCheck::GetName() const {
 //===--------------------------------------------------------------------===//
 // MERGE positions
 //===--------------------------------------------------------------------===//
+namespace {
+struct MergePositionsGlobalState : public GlobalSinkState {
+	MergePositionsGlobalState(ClientContext &context, const vector<LogicalType> &types) : positions(context, types) {
+	}
+
+	mutex lock;
+	ColumnDataCollection positions;
+	ColumnDataScanState scan;
+	idx_t merged_count = 0;
+};
+} // namespace
+
 IcebergCopyOnWriteMergePositions::IcebergCopyOnWriteMergePositions(PhysicalPlan &physical_plan,
-                                                                   PhysicalOperator &merge_plan,
-                                                                   shared_ptr<IcebergMergeRemovedPositions> merge_rows,
-                                                                   shared_ptr<IcebergCopyOnWriteMergeResult> result)
+                                                                   PhysicalOperator &merge_plan)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::VARCHAR, LogicalType::BIGINT},
-                       merge_plan.estimated_cardinality),
-      merge_rows(std::move(merge_rows)), result(std::move(result)) {
+                       merge_plan.estimated_cardinality) {
 	children.push_back(merge_plan);
+}
+
+void IcebergCopyOnWriteMergePositions::BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) {
+	PhysicalOperator::BuildPipelines(current, meta_pipeline);
+	// The child MERGE's action pipelines append positions before the MERGE emits its count to this sink.
+	sink_state = GetGlobalSinkState(current.GetClientContext());
+}
+
+unique_ptr<GlobalSinkState> IcebergCopyOnWriteMergePositions::GetGlobalSinkState(ClientContext &context) const {
+	return make_uniq<MergePositionsGlobalState>(context, types);
+}
+
+void IcebergCopyOnWriteMergePositions::Append(DataChunk &chunk, const vector<idx_t> &row_id_indexes) const {
+	DataChunk positions;
+	positions.InitializeEmpty(types);
+	positions.ReferenceColumns(chunk, row_id_indexes);
+	if (VectorOperations::HasNull(positions.data[0]) || VectorOperations::HasNull(positions.data[1])) {
+		throw InternalException("Copy-on-write MERGE: a removed row must have a filename and file_row_number");
+	}
+	auto &state = sink_state->Cast<MergePositionsGlobalState>();
+	lock_guard<mutex> guard(state.lock);
+	state.positions.Append(positions);
+}
+
+idx_t IcebergCopyOnWriteMergePositions::GetMergedCount() const {
+	return sink_state->Cast<MergePositionsGlobalState>().merged_count;
+}
+
+idx_t IcebergCopyOnWriteMergePositions::GetRemovedCount() const {
+	return sink_state->Cast<MergePositionsGlobalState>().positions.Count();
 }
 
 SinkResultType IcebergCopyOnWriteMergePositions::Sink(ExecutionContext &context, DataChunk &chunk,
                                                       OperatorSinkInput &input) const {
+	auto &state = input.global_state.Cast<MergePositionsGlobalState>();
 	for (idx_t i = 0; i < chunk.size(); i++) {
-		result->merged_count += NumericCast<idx_t>(chunk.GetValue(0, i).GetValue<int64_t>());
+		state.merged_count += NumericCast<idx_t>(chunk.GetValue(0, i).GetValue<int64_t>());
 	}
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
+SinkFinalizeType IcebergCopyOnWriteMergePositions::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+                                                            OperatorSinkFinalizeInput &input) const {
+	auto &state = input.global_state.Cast<MergePositionsGlobalState>();
+	state.positions.InitializeScan(state.scan);
+	return SinkFinalizeType::READY;
+}
+
 SourceResultType IcebergCopyOnWriteMergePositions::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                                    OperatorSourceInput &input) const {
-	lock_guard<mutex> guard(merge_rows->lock);
-	auto &rows_by_file = merge_rows->deletes.rows_by_file;
-	while (!rows_by_file.empty() && rows_by_file.begin()->second.empty()) {
-		rows_by_file.erase(rows_by_file.begin());
-	}
-	if (rows_by_file.empty()) {
-		return SourceResultType::FINISHED;
-	}
-	auto &entry = *rows_by_file.begin();
-	auto &positions = entry.second;
-	auto count = MinValue<idx_t>(positions.size(), STANDARD_VECTOR_SIZE);
-	chunk.data[0].SetVectorType(VectorType::CONSTANT_VECTOR);
-	ConstantVector::GetData<string_t>(chunk.data[0])[0] = StringVector::AddString(chunk.data[0], entry.first);
-	auto row_numbers = FlatVector::GetDataMutable<int64_t>(chunk.data[1]);
-	auto start = positions.size() - count;
-	for (idx_t i = 0; i < count; i++) {
-		row_numbers[i] = NumericCast<int64_t>(positions[start + i]);
-	}
-	positions.resize(start);
-	if (positions.empty()) {
-		rows_by_file.erase(rows_by_file.begin());
-	} else {
-		positions.shrink_to_fit();
-	}
-	result->removed_positions += count;
-	chunk.SetChildCardinality(count);
-	return rows_by_file.empty() ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
+	auto &state = sink_state->Cast<MergePositionsGlobalState>();
+	return state.positions.Scan(state.scan, chunk) ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
 }
 
 string IcebergCopyOnWriteMergePositions::GetName() const {
@@ -220,12 +244,11 @@ void AddReplacedFile(IcebergFileRewriteInput &result, const string &file, const 
 IcebergCopyOnWriteRewrite::IcebergCopyOnWriteRewrite(PhysicalPlan &physical_plan, IcebergTable &table,
                                                      IcebergCopyOnWriteRowCounter &touched_rows,
                                                      optional_ptr<IcebergCopyOnWriteRowCounter> updated_rows,
-                                                     shared_ptr<IcebergCopyOnWriteMergeResult> merge_result,
-                                                     const IcebergMultiFileList &target_files,
-                                                     unique_ptr<LogicalOperator> logical_plan)
+                                                     optional_ptr<IcebergCopyOnWriteMergePositions> merge_positions,
+                                                     const IcebergMultiFileList &target_files)
     : IcebergFileRewrite(physical_plan, {LogicalType::BIGINT}, 1, IcebergWriteOperation::COPY_ON_WRITE_DELETE),
-      table(table), touched_rows(touched_rows), updated_rows(updated_rows), merge_result(std::move(merge_result)),
-      target_files(target_files), logical_plan(std::move(logical_plan)) {
+      table(table), touched_rows(touched_rows), updated_rows(updated_rows), merge_positions(merge_positions),
+      target_files(target_files) {
 }
 
 unique_ptr<GlobalSinkState> IcebergCopyOnWriteRewrite::GetGlobalSinkState(ClientContext &context) const {
@@ -236,9 +259,9 @@ SourceResultType IcebergCopyOnWriteRewrite::GetDataInternal(ExecutionContext &co
                                                             OperatorSourceInput &input) const {
 	auto &state = sink_state->Cast<IcebergFileRewriteGlobalState>();
 	//! An UPDATE returns the rows it updated, a DELETE the rows it removed, a MERGE what the MERGE reported
-	auto count = merge_result   ? merge_result->merged_count.load()
-	             : updated_rows ? updated_rows->GetCount()
-	                            : GetDeletedCount(state.insert_count.load());
+	auto count = merge_positions ? merge_positions->GetMergedCount()
+	             : updated_rows  ? updated_rows->GetCount()
+	                             : GetDeletedCount(state.insert_count.load());
 	chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(count)));
 	chunk.SetChildCardinality(1);
 	return SourceResultType::FINISHED;
@@ -259,7 +282,7 @@ IcebergFileRewriteInput IcebergCopyOnWriteRewrite::GetRewriteInput(const Iceberg
 	}
 	//! A MERGE writes its new rows itself, so this rewrite writes only the kept rows: touched - kept is the number
 	//! of distinct positions removed. More positions than that means its actions matched a row more than once.
-	if (merge_result && merge_result->removed_positions.load() != GetDeletedCount(state.insert_count.load())) {
+	if (merge_positions && merge_positions->GetRemovedCount() != GetDeletedCount(state.insert_count.load())) {
 		throw NotImplementedException(
 		    "The same row was updated multiple times - this is not (yet) supported in Iceberg. Eliminate "
 		    "duplicate matches prior to running the MERGE");
@@ -275,7 +298,7 @@ void IcebergCopyOnWriteRewrite::StageRewrite(IcebergTransactionData &transaction
                                              IcebergSnapshotOperationType operation,
                                              vector<IcebergManifestEntry> &&new_entries,
                                              IcebergManifestDeletes &&replaced_files) const {
-	if (!merge_result) {
+	if (!merge_positions) {
 		IcebergFileRewrite::StageRewrite(transaction_data, state, operation, std::move(new_entries),
 		                                 std::move(replaced_files));
 		return;
@@ -289,9 +312,6 @@ void IcebergCopyOnWriteRewrite::StageRewrite(IcebergTransactionData &transaction
 }
 
 idx_t IcebergCopyOnWriteRewrite::GetDeletedCount(idx_t kept) const {
-	if (touched_rows.GetFiles().empty()) {
-		return 0;
-	}
 	auto touched = touched_rows.GetCount();
 	if (kept > touched) {
 		throw InternalException("Copy-on-write DELETE: kept %llu rows of the %llu rows of the touched files", kept,

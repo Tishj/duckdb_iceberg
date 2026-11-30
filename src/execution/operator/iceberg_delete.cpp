@@ -1,6 +1,7 @@
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "execution/operator/iceberg_delete.hpp"
 #include "execution/operator/copy_on_write/iceberg_copy_on_write.hpp"
+#include "execution/operator/copy_on_write/iceberg_copy_on_write_operators.hpp"
 #include "execution/operator/merge_into/iceberg_merge_delete_collector.hpp"
 
 #include "iceberg_logging.hpp"
@@ -118,6 +119,12 @@ unique_ptr<LocalSinkState> IcebergDelete::GetLocalSinkState(ExecutionContext &co
 //===--------------------------------------------------------------------===//
 SinkResultType IcebergDelete::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<IcebergDeleteGlobalState>();
+
+	if (copy_on_write_merge_positions) {
+		copy_on_write_merge_positions->Append(chunk, row_id_indexes);
+		global_state.total_deleted_count += chunk.size();
+		return SinkResultType::NEED_MORE_INPUT;
+	}
 
 	if (is_equality_delete) {
 		//! The equality-delete file's contents come entirely from the planning-time predicates,
@@ -532,11 +539,6 @@ void IcebergDelete::ScheduleDeletes(Pipeline &pipeline, Event &event, IcebergDel
 	}
 	if (pending_deletes.IsEmpty()) {
 		// An empty UPDATE may have no source scan after optimization.
-		return;
-	}
-	if (copy_on_write_merge_rows) {
-		//! A copy-on-write MERGE drops these rows in the rewrite that runs after it, instead of writing delete files
-		copy_on_write_merge_rows->Add(std::move(pending_deletes));
 		return;
 	}
 	if (!multi_file_list) {

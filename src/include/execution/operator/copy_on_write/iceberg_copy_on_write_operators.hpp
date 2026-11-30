@@ -11,7 +11,6 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "execution/operator/iceberg_file_rewrite.hpp"
-#include "execution/operator/iceberg_pending_deletes.hpp"
 
 namespace duckdb {
 
@@ -66,35 +65,24 @@ public:
 	string GetName() const override;
 };
 
-//! What a copy-on-write MERGE reports to its rewrite
-struct IcebergCopyOnWriteMergeResult {
-	//! The row count the MERGE itself returns
-	atomic<idx_t> merged_count {0};
-	//! The positions its UPDATE and DELETE actions removed, counted with duplicates
-	atomic<idx_t> removed_positions {0};
-};
-
-//! The body of `raw` for a MERGE. Its child is the planned MERGE: as a sink it takes the MERGE's row count, and once
-//! the MERGE has run (its UPDATE and DELETE actions have handed the positions they removed to merge_rows), it is the
-//! source of those positions as (filename, file_row_number), one file per chunk. Each file's positions are freed once
-//! emitted.
+//! Buffers the (filename, file_row_number) columns supplied by MERGE actions. Once the MERGE has finished, its
+//! row count is available to the rewrite and the buffered positions are the input to the raw CTE.
 class IcebergCopyOnWriteMergePositions : public PhysicalOperator {
 public:
-	IcebergCopyOnWriteMergePositions(PhysicalPlan &physical_plan, PhysicalOperator &merge_plan,
-	                                 shared_ptr<IcebergMergeRemovedPositions> merge_rows,
-	                                 shared_ptr<IcebergCopyOnWriteMergeResult> result);
+	IcebergCopyOnWriteMergePositions(PhysicalPlan &physical_plan, PhysicalOperator &merge_plan);
 
-	shared_ptr<IcebergMergeRemovedPositions> merge_rows;
-	shared_ptr<IcebergCopyOnWriteMergeResult> result;
+	void Append(DataChunk &chunk, const vector<idx_t> &row_id_indexes) const;
+	idx_t GetMergedCount() const;
+	idx_t GetRemovedCount() const;
 
 public:
-	// Sink: the MERGE emits only its row count
+	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override;
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
 
 	bool IsSink() const override {
-		return true;
-	}
-	bool ParallelSink() const override {
 		return true;
 	}
 
@@ -116,8 +104,8 @@ public:
 	IcebergCopyOnWriteRewrite(PhysicalPlan &physical_plan, IcebergTable &table,
 	                          IcebergCopyOnWriteRowCounter &touched_rows,
 	                          optional_ptr<IcebergCopyOnWriteRowCounter> updated_rows,
-	                          shared_ptr<IcebergCopyOnWriteMergeResult> merge_result,
-	                          const IcebergMultiFileList &target_files, unique_ptr<LogicalOperator> logical_plan);
+	                          optional_ptr<IcebergCopyOnWriteMergePositions> merge_positions,
+	                          const IcebergMultiFileList &target_files);
 
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
@@ -140,13 +128,11 @@ private:
 	//! For an UPDATE: the updated rows, written after the kept ones
 	optional_ptr<IcebergCopyOnWriteRowCounter> updated_rows;
 	//! For a MERGE: its row count and the number of positions it removed
-	shared_ptr<IcebergCopyOnWriteMergeResult> merge_result;
+	optional_ptr<IcebergCopyOnWriteMergePositions> merge_positions;
 	//! The file list of the keep scan, which reads every touched file. It has loaded their delete files, which are
 	//! removed together with them. Not the DELETE's own scan: in a DELETE ... USING, the scan that a matched row's
 	//! filename comes from can be the source's.
 	const IcebergMultiFileList &target_files;
-	//! Owns the logical plan the rewritten rows were planned from
-	unique_ptr<LogicalOperator> logical_plan;
 };
 
 } // namespace duckdb
