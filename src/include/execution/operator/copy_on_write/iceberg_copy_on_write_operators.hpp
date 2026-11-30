@@ -8,8 +8,8 @@
 
 #pragma once
 
-#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 #include "execution/operator/iceberg_file_rewrite.hpp"
 
 namespace duckdb {
@@ -17,23 +17,16 @@ namespace duckdb {
 class IcebergMultiFileList;
 struct IcebergTable;
 
-//! Passes its rows through unchanged and counts them; with a file column, also records the distinct files
+//! Counts rows on either side of the rewrite while passing them through to the writer.
 class IcebergCopyOnWriteRowCounter : public PhysicalOperator {
 public:
-	IcebergCopyOnWriteRowCounter(PhysicalPlan &physical_plan, PhysicalOperator &child,
-	                             optional_idx file_column = optional_idx());
-
-	//! The column with the filename, if the files are recorded
-	optional_idx file_column;
+	IcebergCopyOnWriteRowCounter(PhysicalPlan &physical_plan, PhysicalOperator &child);
 
 	//! The number of rows that passed; valid once its pipeline has finished
 	idx_t GetCount() const;
-	//! The files of the rows that passed, if recorded; valid once its pipeline has finished
-	const unordered_set<string> &GetFiles() const;
 
 public:
 	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &context) const override;
-	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &context) const override;
 	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
 	                           GlobalOperatorState &gstate, OperatorState &state) const override;
 
@@ -42,6 +35,31 @@ public:
 	}
 
 	string GetName() const override;
+};
+
+//! Consumes one dictionary row per touched file on the build side of the join. Before its probe starts,
+//! install the exact filename filter on the keep scan. The rewrite also uses these paths at commit.
+class IcebergCopyOnWriteTouchedFiles : public PhysicalOperator {
+public:
+	IcebergCopyOnWriteTouchedFiles(PhysicalPlan &physical_plan, PhysicalOperator &child,
+	                               shared_ptr<DynamicTableFilterSet> filters, ProjectionIndex filename_column);
+	const vector<Value> &GetFiles() const;
+	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &context) const override;
+	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
+	                           GlobalOperatorState &gstate, OperatorState &state) const override;
+	bool ParallelOperator() const override {
+		return true;
+	}
+	bool RequiresOperatorFinalize() const override {
+		return true;
+	}
+	OperatorFinalResultType OperatorFinalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                                         OperatorFinalizeInput &input) const override;
+	string GetName() const override;
+
+private:
+	shared_ptr<DynamicTableFilterSet> filters;
+	ProjectionIndex filename_column;
 };
 
 //! Passes the kept rows of a V3 copy-on-write rewrite through, refusing any whose lineage is still NULL. Such a row
@@ -102,7 +120,7 @@ public:
 class IcebergCopyOnWriteRewrite : public IcebergFileRewrite {
 public:
 	IcebergCopyOnWriteRewrite(PhysicalPlan &physical_plan, IcebergTable &table,
-	                          IcebergCopyOnWriteRowCounter &touched_rows,
+	                          IcebergCopyOnWriteTouchedFiles &touched_files, IcebergCopyOnWriteRowCounter &touched_rows,
 	                          optional_ptr<IcebergCopyOnWriteRowCounter> updated_rows,
 	                          optional_ptr<IcebergCopyOnWriteMergePositions> merge_positions,
 	                          const IcebergMultiFileList &target_files);
@@ -123,7 +141,8 @@ private:
 	idx_t GetDeletedCount(idx_t kept) const;
 
 	IcebergTable &table;
-	//! The rows of the touched files (the join with dict's output), which also records the files
+	IcebergCopyOnWriteTouchedFiles &touched_files;
+	//! The rows of the touched files, counted on the probe side of the join
 	IcebergCopyOnWriteRowCounter &touched_rows;
 	//! For an UPDATE: the updated rows, written after the kept ones
 	optional_ptr<IcebergCopyOnWriteRowCounter> updated_rows;

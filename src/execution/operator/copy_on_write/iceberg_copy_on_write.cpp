@@ -7,8 +7,6 @@
 #include "duckdb/function/builtin_function_lookup.hpp"
 #include "duckdb/function/window/rows_functions.hpp"
 #include "duckdb/function/window_function.hpp"
-#include "duckdb/optimizer/join_filter_pushdown_optimizer.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
@@ -68,38 +66,67 @@ private:
 	PhysicalOperator &source;
 };
 
-//! Counts the rows of its child (see IcebergCopyOnWriteRowCounter); its output is its child's
-class LogicalCopyOnWriteRowCount : public LogicalExtensionOperator {
+//! The physical counters, file filter and lineage check all forward their child's columns.
+class LogicalCopyOnWritePassthrough : public LogicalExtensionOperator {
 public:
-	explicit LogicalCopyOnWriteRowCount(unique_ptr<LogicalOperator> child, optional_idx file_column = optional_idx())
-	    : file_column(file_column) {
+	explicit LogicalCopyOnWritePassthrough(unique_ptr<LogicalOperator> child) {
 		children.push_back(std::move(child));
-	}
-
-	//! The column of the child with the filename, if the files are to be recorded too
-	optional_idx file_column;
-	optional_ptr<IcebergCopyOnWriteRowCounter> counter;
-
-public:
-	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
-		auto &child = planner.CreatePlan(*children[0]);
-		auto &result = planner.Make<IcebergCopyOnWriteRowCounter>(child, file_column);
-		counter = result.Cast<IcebergCopyOnWriteRowCounter>();
-		return result;
 	}
 
 	vector<ColumnBinding> GetColumnBindings() override {
 		return children[0]->GetColumnBindings();
 	}
 
-	string GetExtensionName() const override {
-		return "iceberg_copy_on_write_row_count";
-	}
-
 protected:
 	void ResolveTypes() override {
 		types = children[0]->types;
 	}
+};
+
+class LogicalCopyOnWriteRowCount : public LogicalCopyOnWritePassthrough {
+public:
+	using LogicalCopyOnWritePassthrough::LogicalCopyOnWritePassthrough;
+	optional_ptr<IcebergCopyOnWriteRowCounter> counter;
+
+	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
+		auto &child = planner.CreatePlan(*children[0]);
+		auto &result = planner.Make<IcebergCopyOnWriteRowCounter>(child);
+		counter = result.Cast<IcebergCopyOnWriteRowCounter>();
+		return result;
+	}
+
+	string GetExtensionName() const override {
+		return "iceberg_copy_on_write_row_count";
+	}
+};
+
+class LogicalCopyOnWriteTouchedFiles : public LogicalCopyOnWritePassthrough {
+public:
+	LogicalCopyOnWriteTouchedFiles(unique_ptr<LogicalOperator> child, LogicalGet &keep_get)
+	    : LogicalCopyOnWritePassthrough(std::move(child)), filename_column(keep_get.GetColumnIds().size() - 2) {
+		// BindKeepScan appended filename and file_row_number to the scan's requested columns.
+		if (!keep_get.dynamic_filters) {
+			keep_get.dynamic_filters = make_shared_ptr<DynamicTableFilterSet>();
+		}
+		filters = keep_get.dynamic_filters;
+	}
+
+	optional_ptr<IcebergCopyOnWriteTouchedFiles> touched_files;
+
+	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
+		auto &child = planner.CreatePlan(*children[0]);
+		auto &result = planner.Make<IcebergCopyOnWriteTouchedFiles>(child, filters, filename_column);
+		touched_files = result.Cast<IcebergCopyOnWriteTouchedFiles>();
+		return result;
+	}
+
+	string GetExtensionName() const override {
+		return "iceberg_copy_on_write_touched_files";
+	}
+
+private:
+	ProjectionIndex filename_column;
+	shared_ptr<DynamicTableFilterSet> filters;
 };
 
 //! Bind `SELECT * FROM <table>`, then add virtual columns to its scan: on V3, the row lineage columns
@@ -164,34 +191,23 @@ unique_ptr<Expression> ColumnRef(const LogicalType &type, TableIndex table_index
 	return make_uniq<BoundColumnRefExpression>(type, ColumnBinding(table_index, ProjectionIndex(column_index)));
 }
 
-//! See IcebergCopyOnWriteLineageCheck; its output is its child's
-class LogicalCopyOnWriteLineageCheck : public LogicalExtensionOperator {
+class LogicalCopyOnWriteLineageCheck : public LogicalCopyOnWritePassthrough {
 public:
 	LogicalCopyOnWriteLineageCheck(unique_ptr<LogicalOperator> child, string statement)
-	    : statement(std::move(statement)) {
-		children.push_back(std::move(child));
+	    : LogicalCopyOnWritePassthrough(std::move(child)), statement(std::move(statement)) {
 	}
 
-	string statement;
-
-public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<IcebergCopyOnWriteLineageCheck>(child, statement);
-	}
-
-	vector<ColumnBinding> GetColumnBindings() override {
-		return children[0]->GetColumnBindings();
 	}
 
 	string GetExtensionName() const override {
 		return "iceberg_copy_on_write_lineage_check";
 	}
 
-protected:
-	void ResolveTypes() override {
-		types = children[0]->types;
-	}
+private:
+	string statement;
 };
 
 PhysicalOperator &PlanJoinRewrite(ClientContext &context, PhysicalPlanGenerator &planner,
@@ -379,11 +395,14 @@ PhysicalOperator &PlanJoinRewrite(ClientContext &context, PhysicalPlanGenerator 
 	auto touched = dict_ref();
 	auto touched_index = touched->table_index;
 	auto touched_join = make_uniq<LogicalComparisonJoin>(JoinType::INNER);
-	auto &touched_join_ref = *touched_join;
 	touched_join->conditions.emplace_back(ColumnRef(raw_types[0], keep_index, column_count),
 	                                      ColumnRef(dict_types[0], touched_index, 0), ExpressionType::COMPARE_EQUAL);
 	touched_join->AddChild(std::move(keep));
-	touched_join->AddChild(std::move(touched));
+	// Publish an exact filename filter from the distinct dictionary rows before the keep scan starts.
+	// DuckDB's general join filters can admit unrelated files above dynamic_or_filter_threshold.
+	auto file_filter = make_uniq<LogicalCopyOnWriteTouchedFiles>(std::move(touched), keep_get);
+	auto &file_filter_ref = *file_filter;
+	touched_join->AddChild(std::move(file_filter));
 
 	//! ANTI JOIN deletee ON dict.file_no = deletee.file_no AND keep.file_row_number = deletee.file_row_number
 	auto anti_join = make_uniq<LogicalComparisonJoin>(JoinType::ANTI);
@@ -391,9 +410,8 @@ PhysicalOperator &PlanJoinRewrite(ClientContext &context, PhysicalPlanGenerator 
 	                                   ColumnRef(dict_types[1], deletee_index, 0), ExpressionType::COMPARE_EQUAL);
 	anti_join->conditions.emplace_back(ColumnRef(raw_types[1], keep_index, column_count + 1),
 	                                   ColumnRef(raw_types[1], deletee_index, 1), ExpressionType::COMPARE_EQUAL);
-	//! count the rows of the touched files, before the anti join removes the deleted ones, and record the files:
-	//! every file of dict has a live row here, including a file whose rows are all deleted
-	auto touched_rows = make_uniq<LogicalCopyOnWriteRowCount>(std::move(touched_join), column_count);
+	//! Count the live rows of the touched files before the anti join removes the matched positions.
+	auto touched_rows = make_uniq<LogicalCopyOnWriteRowCount>(std::move(touched_join));
 	auto &touched_rows_ref = *touched_rows;
 	anti_join->AddChild(std::move(touched_rows));
 	anti_join->AddChild(std::move(deletee));
@@ -429,16 +447,6 @@ PhysicalOperator &PlanJoinRewrite(ClientContext &context, PhysicalPlanGenerator 
 		                                      std::move(updated_rows), LogicalOperatorType::LOGICAL_UNION, true);
 	}
 
-	//! The join with dict restricts the keep scan to the touched files at runtime: its build side becomes a filter on
-	//! the constant `filename` column, which the scan can evaluate once per file to prune untouched files.
-	Optimizer optimizer(*binder, context);
-	JoinFilterPushdownOptimizer join_filter_pushdown(optimizer);
-	join_filter_pushdown.VisitOperator(*rows);
-	if (touched_join_ref.filter_pushdown) {
-		//! The statement's predicate usually selects few rows, so the touched files are worth filtering on
-		touched_join_ref.filter_pushdown->build_side_has_filter = true;
-	}
-
 	//! The statement's plan is resolved already; only the new operators above the raw CTE body need it.
 	ColumnBindingResolver dict_resolver;
 	dict_resolver.VisitOperator(*dict);
@@ -456,15 +464,16 @@ PhysicalOperator &PlanJoinRewrite(ClientContext &context, PhysicalPlanGenerator 
 		throw InternalException("Copy-on-write %s: the planned rows have %llu columns, expected %llu", statement,
 		                        rows_plan.GetTypes().size(), column_count);
 	}
-	if (!touched_rows_ref.counter || (updated_rows_ref && !updated_rows_ref->counter)) {
-		throw InternalException("Copy-on-write %s: the rows are not counted", statement);
+	if (!file_filter_ref.touched_files || !touched_rows_ref.counter ||
+	    (updated_rows_ref && !updated_rows_ref->counter)) {
+		throw InternalException("Copy-on-write %s: the rewrite inputs were not planned", statement);
 	}
 
 	//! Use the same replacement-file writer and snapshot staging as maintenance rewrites.
 	auto &rewrite = planner
-	                    .Make<IcebergCopyOnWriteRewrite>(table.table_info, *touched_rows_ref.counter,
-	                                                     updated_rows_ref ? updated_rows_ref->counter : nullptr,
-	                                                     merge_positions, target_files)
+	                    .Make<IcebergCopyOnWriteRewrite>(
+	                        table.table_info, *file_filter_ref.touched_files, *touched_rows_ref.counter,
+	                        updated_rows_ref ? updated_rows_ref->counter : nullptr, merge_positions, target_files)
 	                    .Cast<IcebergCopyOnWriteRewrite>();
 	rewrite.PlanCopy(context, planner, metadata, rows_plan, optional_idx(),
 	                 with_row_lineage ? IcebergInsertVirtualColumns::WRITE_ROW_ID_AND_SEQUENCE_NUMBER

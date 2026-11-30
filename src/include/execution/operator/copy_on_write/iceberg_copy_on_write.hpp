@@ -34,14 +34,13 @@ class PhysicalPlanGenerator;
 //!
 //! The paths are long, and the anti join's hash table holds one entry per deleted row, so it holds an 8-byte file
 //! number instead: `dict` numbers the touched files, one row per file. `raw` keeps the path, but the scan produces it
-//! as one value per chunk, which the materialized CTE stores compactly. The join with dict, whose build side becomes a
-//! runtime filter on the keep scan's `filename`, can prune untouched files.
+//! as one value per chunk, which the materialized CTE stores compactly. The join's build side installs the dictionary's
+//! paths as an exact filter on the keep scan's `filename` before any data file is opened.
 //!
 //! DELETE ... USING can match a row more than once, so `deletee` can hold a position twice. The anti join removes the
 //! row either way, so the number of deleted rows is not counted on `deletee` but on the probe side, where each row
 //! of the table appears once: the rows of the touched files (the join with dict) minus the kept rows (the rows the
-//! writer wrote). The counter of the touched rows also records their files, which the rewrite replaces: a file whose
-//! rows are all deleted produces no kept row, but its rows still pass the join with dict.
+//! writer wrote). The rewrite replaces every file listed in `dict`, including files with no kept rows.
 //!
 //! A copy-on-write UPDATE is planned the same way, with the new version of each matched row in `raw`, and writes the
 //! kept rows UNION ALL those new versions. Every live row of a touched file is then written exactly once, unless an
