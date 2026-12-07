@@ -167,7 +167,7 @@ COPY (
 statement error
 SELECT * FROM iceberg_scan('{TEST_DIR}/missing_spec.metadata.json');
 ----
-Invalid Configuration Error: Manifest refers to partition spec 999, which is not in the table's partition-specs
+references 'partition_spec_id' 999 which doesn't exist
 
 query I
 SELECT 42;

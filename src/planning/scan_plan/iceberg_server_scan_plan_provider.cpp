@@ -41,7 +41,7 @@ void ServerSideScanPlanProvider::StartDataManifestScan(const vector<bool> &match
 	}
 	data_manifest_scan_started = true;
 	for (idx_t i = 0; i < plan.data_manifests.size(); i++) {
-		read_state.PushBatch(ManifestReadBatch {i, 0, plan.data_manifests[i].GetManifestEntries().size()});
+		read_state.PushBatch(i, plan.data_manifests[i].GetManifestEntries());
 	}
 }
 
@@ -59,7 +59,7 @@ ServerSideScanPlanProvider::GetDeleteIndexes(const vector<idx_t> &manifest_index
 }
 
 bool ServerSideScanPlanProvider::TryGetNextBatch(IcebergDataViewCursor &cursor) {
-	return cursor.has_current_batch || read_state.TryReadBatch(cursor);
+	return cursor.current_batch || read_state.TryReadBatch(cursor);
 }
 
 void ServerSideScanPlanProvider::FinishScanTasks() {

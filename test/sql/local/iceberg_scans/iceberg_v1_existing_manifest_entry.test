@@ -20,6 +20,26 @@ order by all
 ----
 DATA	0	0
 
+statement ok
+SET iceberg_enable_manifest_cache = false;
+
+statement ok
+CALL enable_logging('Iceberg', storage='memory');
+
+# Planning needs neither the manifests listed inline by a V1 snapshot nor the manifests in a list with NULL counts.
+statement ok
+EXPLAIN SELECT *
+FROM iceberg_scan('data/persistent/iceberg_v1_deprecated/default/legacy_v1/metadata/v1.metadata.json');
+
+statement ok
+EXPLAIN SELECT *
+FROM iceberg_scan('data/persistent/iceberg_v1_repro/repro/merch_v1/metadata/00004-v3-upgraded-v1-null-counts.metadata.json');
+
+query I
+SELECT count(*) FROM duckdb_logs() WHERE type = 'Iceberg' AND message LIKE '%phase=manifest_parse %';
+----
+0
+
 # A format upgrade does not write a snapshot, so this V3 metadata still references a V1 manifest list.
 # Its V2-only fields are absent and all six V1-optional count fields are NULL.
 query III

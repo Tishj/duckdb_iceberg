@@ -77,7 +77,7 @@ void IcebergSnapshotWriter::WriteManifest(const IcebergPendingManifest &pending)
 		first_row_id = row_ids.AllocateManifest(pending);
 	}
 	auto manifest = WriteManifestFile(pending.GetMetadata(), pending.GetEntries(), first_row_id);
-	snapshot.metrics.AddManifestEntries(manifest.GetFile().content, manifest.GetManifestEntries());
+	snapshot.metrics.AddManifestEntries(pending.GetMetadata().content, pending.GetEntries());
 	AddExistingManifest(std::move(manifest));
 }
 

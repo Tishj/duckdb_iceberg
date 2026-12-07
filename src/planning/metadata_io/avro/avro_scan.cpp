@@ -113,18 +113,14 @@ void AvroScan::FindCachedManifests() {
 				info.SetManifestMetadata(index, std::move(metadata));
 				manifest.parsed_manifest = std::move(cached);
 				if (info.read_state) {
-					info.read_state->PushBatch({index, 0, manifest.GetManifestEntries().size()});
+					info.read_state->PushBatch(index, manifest.GetManifestEntries());
 				}
 				cache_hits++;
 				continue;
 			}
 			cache_misses.emplace_back(index, std::move(key));
 		}
-		if (info.read_state) {
-			auto &counts = *manifest.GetFile().counts;
-			manifest.GetOrCreateManifestEntries().reserve(*counts.added_files_count + *counts.existing_files_count +
-			                                              *counts.deleted_files_count);
-		}
+		manifest.GetOrCreateManifestEntries();
 		to_read.push_back(index);
 	}
 	// Retain the original merged decoding types even when only some manifests missed.

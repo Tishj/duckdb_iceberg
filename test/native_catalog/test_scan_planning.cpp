@@ -742,7 +742,7 @@ TEST_CASE("Iceberg delete candidate buckets preserve paths partitions and conser
 	Connection connection(database);
 	auto &context = *connection.context;
 	auto spec = PartitionSpec();
-	vector<IcebergManifestEntry> entries;
+	deque<IcebergManifestEntry> entries;
 	entries.push_back(DeleteEntry(0, Value::DOUBLE(1), "original.parquet"));
 	entries.push_back(DeleteEntry(1, Value::DOUBLE(1), "original.parquet"));
 	entries.push_back(DeleteEntry(2, Value::DOUBLE(1), "other.parquet"));
@@ -849,7 +849,7 @@ TEST_CASE("Iceberg partition groups retain duplicate entries across growth and c
 		entry.data_file.partition_info.push_back({1002, Value()});
 		return entry;
 	};
-	vector<IcebergManifestEntry> entries;
+	deque<IcebergManifestEntry> entries;
 	for (idx_t pass = 0; pass < 2; pass++) {
 		for (idx_t i = 0; i < group_count; i++) {
 			auto entry = entry_for(i);
@@ -911,7 +911,7 @@ TEST_CASE("Iceberg partition groups preserve typed equality and boundary values"
 	for (auto &values : cases) {
 		INFO(values[0].type().ToString());
 		// Discover the type after an initially untyped NULL; retain duplicate keys.
-		vector<IcebergManifestEntry> entries {DeleteEntry(0, Value())};
+		deque<IcebergManifestEntry> entries {DeleteEntry(0, Value())};
 		for (auto &value : values) {
 			entries.push_back(DeleteEntry(entries.size(), value));
 			entries.push_back(DeleteEntry(entries.size(), value));
@@ -951,7 +951,7 @@ TEST_CASE("Iceberg indexed candidates agree with exhaustive delete applicability
 	                      Value(LogicalType::DOUBLE), Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()),
 	                      Value::DOUBLE(-0.0),        Value::INTEGER(1)};
 	for (auto delete_spec_id : {0, 17, 18}) {
-		vector<IcebergManifestEntry> entries;
+		deque<IcebergManifestEntry> entries;
 		for (auto &value : values) {
 			for (auto content : {IcebergManifestEntryContentType::POSITION_DELETES,
 			                     IcebergManifestEntryContentType::EQUALITY_DELETES}) {
@@ -1593,6 +1593,41 @@ TEST_CASE("Iceberg delete manifests are read by waiting threads and by async thr
 	REQUIRE(overlapping_opens == 2);
 }
 
+TEST_CASE("Iceberg published batches retain their entries as an uncounted manifest grows", "[iceberg_planning]") {
+	PlanningTest test;
+	Query(test.connection, "CREATE TABLE lake.default.t (id INTEGER)");
+	auto bound = test.Bind();
+	auto &base = bound->Cast<MultiFileBindData>().file_list->Cast<IcebergMultiFileList>().GetScanPlanner();
+	auto &context = *test.connection.context;
+	vector<IcebergManifestListEntry> files;
+	files.emplace_back(
+	    IcebergManifestFile("manifest.avro", 0, 1, IcebergManifest(0, IcebergManifestContentType::DATA, 1)));
+	ManifestEntryReadState batches;
+	IcebergManifestFileScanInfo scan(context, base.GetMetadata(), base.GetSnapshot(), files, base.GetOptions(),
+	                                 FileSystem::GetFileSystem(context), base.GetPath(), &batches, {0});
+	auto publish = [&](idx_t i) {
+		vector<IcebergManifestEntry> chunk(2);
+		chunk[0].data_file.record_count = 2 * i;
+		chunk[1].data_file.record_count = 2 * i + 1;
+		scan.AddEntries(i, 0, std::move(chunk));
+		scan.FinishBatch(i);
+	};
+	publish(0);
+	IcebergDataViewCursor cursor;
+	REQUIRE(batches.TryReadBatch(cursor));
+	auto first_entry = &cursor.current_batch->entries[1].get();
+	for (idx_t i = 1; i < 256; i++) {
+		publish(i);
+	}
+	// The entry and the batch referencing it both survive growth and transfer to the cache's shared owner.
+	auto shared = files[0].ShareManifestEntries();
+	REQUIRE(&(*shared)[1] == first_entry);
+	REQUIRE(&cursor.current_batch->entries[1].get() == first_entry);
+	REQUIRE(first_entry->data_file.record_count == 1);
+	REQUIRE(batches.TryReadBatch(cursor));
+	REQUIRE(cursor.current_batch->entries[0].get().data_file.record_count == 2);
+}
+
 TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction", "[iceberg_planning]") {
 	PlanningTest test;
 	Query(test.connection, "SET iceberg_enable_manifest_cache=false");
@@ -1670,9 +1705,13 @@ TEST_CASE("Iceberg parsed manifest ownership inheritance identity and eviction",
 	auto invalid_counts = descriptors;
 	invalid_counts[0].GetManifest().counts = IcebergManifestCounts::Zero();
 	ManifestEntryReadState batches;
-	REQUIRE_THROWS_WITH(AvroScan::ScanManifest(base.GetSnapshot(), invalid_counts, base.GetOptions(), fs,
-	                                           base.GetPath(), base.GetMetadata(), context, &batches, {0}),
-	                    Catch::Contains("more entries than its manifest-list counts"));
+	auto hit = AvroScan::ScanManifest(base.GetSnapshot(), invalid_counts, base.GetOptions(), fs, base.GetPath(),
+	                                  base.GetMetadata(), context, &batches, {0});
+	REQUIRE(hit->Finished());
+	IcebergDataViewCursor cursor;
+	REQUIRE(batches.TryReadBatch(cursor));
+	REQUIRE(cursor.current_batch->entries.size() == 1);
+	REQUIRE(&cursor.current_batch->entries[0].get() == &after_eviction[0].GetManifestEntries()[0]);
 	auto invalid_content = descriptors;
 	invalid_content[0].GetManifest().content = IcebergManifestContentType::DELETE;
 	REQUIRE_THROWS_WITH(read(invalid_content, {0}), Catch::Contains("header does not match"));

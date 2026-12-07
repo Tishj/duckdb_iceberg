@@ -22,7 +22,7 @@ static constexpr int32_t MAX_ICEBERG_FORMAT_VERSION = 3;
 static constexpr const char *METADATA_LOG_CLOCK_SKEW_CONFIG_VARIABLE = "iceberg_metadata_log_clock_skew_ms";
 static constexpr int64_t DEFAULT_METADATA_LOG_CLOCK_SKEW_MS = 0;
 
-// The number of manifest entries a manifest-list count may reserve up front for a single manifest
+// Compatibility with configurations that set the former up-front reservation limit.
 static constexpr const char *MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE = "iceberg_max_reserved_manifest_entries";
 static constexpr uint64_t DEFAULT_MAX_RESERVED_MANIFEST_ENTRIES = 1000000;
 static constexpr uint64_t MAX_MAX_RESERVED_MANIFEST_ENTRIES = 100000000;

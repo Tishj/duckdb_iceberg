@@ -53,8 +53,10 @@ void KeyPart(string &key, const string &part) {
 
 } // namespace
 
-idx_t EstimateManifestEntries(const vector<IcebergManifestEntry> &entries) {
-	idx_t size = sizeof(entries) + entries.capacity() * sizeof(IcebergManifestEntry);
+idx_t EstimateManifestEntries(const deque<IcebergManifestEntry> &entries) {
+	// Allow for the deque block directory and a partially filled end block.
+	idx_t size = sizeof(entries) + entries.size() * (sizeof(IcebergManifestEntry) + sizeof(void *)) +
+	             MaxValue<idx_t>(4096, 16 * sizeof(IcebergManifestEntry));
 	for (auto &entry : entries) {
 		auto &file = entry.data_file;
 		size += file.file_path.capacity() + file.file_format.capacity() + 2;
@@ -166,19 +168,10 @@ IcebergManifestMetadata IcebergParsedManifest::Validate(const IcebergManifestFil
 		                                    "%d, but no spec with that ID exists in the metadata",
 		                                    file.manifest_path, metadata.partition_spec_id);
 	}
-	// Streaming misses enforce this before publishing references; hits must enforce it too.
-	if (scan.read_state && file.counts && file.counts->FilesComplete()) {
-		auto count =
-		    *file.counts->added_files_count + *file.counts->existing_files_count + *file.counts->deleted_files_count;
-		if (entries->size() > count) {
-			throw InvalidConfigurationException("Manifest '%s' contains more entries than its manifest-list counts",
-			                                    file.manifest_path);
-		}
-	}
 	return metadata;
 }
 
-const vector<IcebergManifestEntry> &IcebergManifestListEntry::GetManifestEntries() const {
+const deque<IcebergManifestEntry> &IcebergManifestListEntry::GetManifestEntries() const {
 	if (parsed_manifest) {
 		return parsed_manifest->Entries();
 	}
@@ -189,7 +182,7 @@ const vector<IcebergManifestEntry> &IcebergManifestListEntry::GetManifestEntries
 	return *manifest_entries;
 }
 
-vector<IcebergManifestEntry> &IcebergManifestListEntry::GetOrCreateManifestEntries() {
+deque<IcebergManifestEntry> &IcebergManifestListEntry::GetOrCreateManifestEntries() {
 	if (parsed_manifest) {
 		manifest_entries = parsed_manifest->Entries();
 		parsed_manifest.reset();
@@ -204,13 +197,13 @@ vector<IcebergManifestEntry> &IcebergManifestListEntry::GetOrCreateManifestEntri
 	return *manifest_entries;
 }
 
-vector<IcebergManifestEntry> IcebergManifestListEntry::TakeManifestEntries() {
+deque<IcebergManifestEntry> &&IcebergManifestListEntry::TakeManifestEntries() {
 	auto result = std::move(GetOrCreateManifestEntries());
 	manifest_entries.reset();
 	return result;
 }
 
-shared_ptr<const vector<IcebergManifestEntry>> IcebergManifestListEntry::ShareManifestEntries() {
+shared_ptr<const deque<IcebergManifestEntry>> IcebergManifestListEntry::ShareManifestEntries() {
 	if (parsed_manifest) {
 		return parsed_manifest->SharedEntries();
 	}
@@ -218,7 +211,7 @@ shared_ptr<const vector<IcebergManifestEntry>> IcebergManifestListEntry::ShareMa
 		// Allocate the owner before moving. If allocation, index construction or
 		// validation throws, this descriptor still owns every streamed entry.
 		auto &entries = GetOrCreateManifestEntries();
-		shared_entries = make_shared_ptr<const vector<IcebergManifestEntry>>(std::move(entries));
+		shared_entries = make_shared_ptr<const deque<IcebergManifestEntry>>(std::move(entries));
 		manifest_entries.reset();
 	}
 	return shared_entries;

@@ -23,10 +23,10 @@ public:
 	optional_idx GetEstimatedCacheMemory() const override {
 		return estimated_memory;
 	}
-	const vector<IcebergManifestEntry> &Entries() const {
+	const deque<IcebergManifestEntry> &Entries() const {
 		return *entries;
 	}
-	const shared_ptr<const vector<IcebergManifestEntry>> &SharedEntries() const {
+	const shared_ptr<const deque<IcebergManifestEntry>> &SharedEntries() const {
 		return entries;
 	}
 	const shared_ptr<const IcebergDeleteCandidateIndex> &DeleteIndex() const {
@@ -36,14 +36,14 @@ public:
 	                                 const IcebergManifestListEntry &manifest) const;
 
 private:
-	const shared_ptr<const vector<IcebergManifestEntry>> entries;
+	const shared_ptr<const deque<IcebergManifestEntry>> entries;
 	const InsertionOrderPreservingMap<Value> header;
 	shared_ptr<const IcebergDeleteCandidateIndex> delete_index;
 	idx_t estimated_memory;
 };
 
-//! Owned allocations in entries, including unused vector capacity.
-idx_t EstimateManifestEntries(const vector<IcebergManifestEntry> &entries);
+//! Estimated owned memory of the entries and their deque storage.
+idx_t EstimateManifestEntries(const deque<IcebergManifestEntry> &entries);
 //! Length-delimited identity includes the resolved path and actual decoding contract.
 string ManifestCacheKey(const IcebergManifestFileScanInfo &scan, idx_t manifest_idx);
 

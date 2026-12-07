@@ -4,6 +4,7 @@
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/deque.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -14,6 +15,7 @@
 
 #include "core/metadata/manifest/iceberg_manifest.hpp"
 
+#include <iterator>
 #include <variant>
 
 namespace duckdb {
@@ -134,7 +136,7 @@ public:
 	ManifestPartitions partitions;
 
 public:
-	void SetCountsFromEntries(const vector<IcebergManifestEntry> &entries);
+	void SetCountsFromEntries(const deque<IcebergManifestEntry> &entries);
 };
 
 //! A descriptor for an existing Avro manifest, including its snapshot identity.
@@ -147,7 +149,7 @@ struct IcebergManifestFile : public IcebergManifest {
 	//! Resolve inherited identities against this file before moving entries into a replacement.
 	//! ADDED entries become EXISTING and explicit identities are preserved. Previously DELETED entries are
 	//! dropped: a tombstone belongs only to the snapshot that deleted the file (Apache Iceberg semantics).
-	vector<IcebergManifestEntry> PrepareEntriesForRewrite(vector<IcebergManifestEntry> entries) const;
+	vector<IcebergManifestEntry> PrepareEntriesForRewrite(deque<IcebergManifestEntry> &&entries) const;
 
 	string manifest_path;
 	int64_t manifest_length;
@@ -160,7 +162,10 @@ public:
 	}
 	IcebergManifestListEntry(IcebergManifestFile file, IcebergManifestMetadata metadata,
 	                         vector<IcebergManifestEntry> entries)
-	    : manifest_metadata(std::move(metadata)), manifest_entries(std::move(entries)), manifest(std::move(file)) {
+	    : manifest_metadata(std::move(metadata)),
+	      manifest_entries(std::in_place, std::make_move_iterator(entries.begin()),
+	                       std::make_move_iterator(entries.end())),
+	      manifest(std::move(file)) {
 	}
 	IcebergManifestListEntry(const IcebergManifestListEntry &) = default;
 	IcebergManifestListEntry(IcebergManifestListEntry &&) = default;
@@ -206,12 +211,12 @@ public:
 	bool HasManifestEntries() const {
 		return manifest_entries.has_value() || shared_entries != nullptr || parsed_manifest != nullptr;
 	}
-	const vector<IcebergManifestEntry> &GetManifestEntries() const;
+	const deque<IcebergManifestEntry> &GetManifestEntries() const;
 	//! Explicit copy-on-write; readers never detach the shared payload.
-	vector<IcebergManifestEntry> &GetOrCreateManifestEntries();
-	vector<IcebergManifestEntry> TakeManifestEntries();
+	deque<IcebergManifestEntry> &GetOrCreateManifestEntries();
+	deque<IcebergManifestEntry> &&TakeManifestEntries();
 	//! Retain scan ownership while constructing a cache payload, including on failure.
-	shared_ptr<const vector<IcebergManifestEntry>> ShareManifestEntries();
+	shared_ptr<const deque<IcebergManifestEntry>> ShareManifestEntries();
 	void ResetManifestEntries();
 
 public:
@@ -231,17 +236,21 @@ public:
 		return HasFile() ? std::get<IcebergManifestFile>(manifest) : std::get<IcebergManifest>(manifest);
 	}
 	optional<IcebergManifestMetadata> manifest_metadata;
-	optional<vector<IcebergManifestEntry>> manifest_entries;
+	//! Published entries keep their addresses as subsequent Avro batches are appended.
+	optional<deque<IcebergManifestEntry>> manifest_entries;
 	//! Only completed, unbound content is shared. The descriptor above stays scan-local.
 	shared_ptr<const class IcebergParsedManifest> parsed_manifest;
 	InsertionOrderPreservingMap<Value> manifest_header;
 
 private:
-	shared_ptr<const vector<IcebergManifestEntry>> shared_entries;
+	shared_ptr<const deque<IcebergManifestEntry>> shared_entries;
 
 	IcebergManifestListEntry(IcebergManifest manifest, IcebergManifestMetadata metadata,
 	                         vector<IcebergManifestEntry> entries)
-	    : manifest_metadata(std::move(metadata)), manifest_entries(std::move(entries)), manifest(std::move(manifest)) {
+	    : manifest_metadata(std::move(metadata)),
+	      manifest_entries(std::in_place, std::make_move_iterator(entries.begin()),
+	                       std::make_move_iterator(entries.end())),
+	      manifest(std::move(manifest)) {
 	}
 
 	std::variant<IcebergManifest, IcebergManifestFile> manifest;

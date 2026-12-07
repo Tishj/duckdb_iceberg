@@ -153,8 +153,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    SetScope::GLOBAL);
 	config.AddExtensionOption(
 	    MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE,
-	    "The maximum number of manifest entries the manifest-list file counts may reserve up front for a single "
-	    "manifest. Scanning a manifest that declares more entries fails; the setting can be raised up to 100000000.",
+	    "Deprecated. Manifest scans allocate entries as they are read. This setting has no effect.",
 	    LogicalType::UBIGINT, Value::UBIGINT(DEFAULT_MAX_RESERVED_MANIFEST_ENTRIES), SetMaxReservedManifestEntries);
 	config.AddExtensionOption(
 	    IcebergWrittenFiles::SETTING,

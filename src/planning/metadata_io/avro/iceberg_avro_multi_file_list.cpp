@@ -104,21 +104,11 @@ void IcebergManifestFileScanInfo::PublishEntries(idx_t manifest_index, vector<Ic
 	lock_guard<mutex> manifest_guard(GetManifestLock(manifest_index));
 	auto &manifest_entries = manifest_file.GetOrCreateManifestEntries();
 	idx_t start_index = manifest_entries.size();
-	if (read_state) {
-		//! Streaming consumers retain references into this vector after publication. AvroScan
-		//! reserves the exact manifest-list file count for selected misses, so exceeding the
-		//! reserved capacity means the advertised count was wrong; appending would invalidate those
-		//! references.
-		if (entries.size() > manifest_entries.capacity() - manifest_entries.size()) {
-			throw InvalidConfigurationException("Manifest '%s' contains more entries than its manifest-list counts",
-			                                    manifest_file.GetFile().manifest_path);
-		}
-	}
 	for (auto &entry : entries) {
 		manifest_entries.push_back(std::move(entry));
 	}
 	if (read_state) {
-		read_state->PushBatch(ManifestReadBatch(manifest_index, start_index, manifest_entries.size()));
+		read_state->PushBatch(manifest_index, manifest_entries, start_index);
 	}
 }
 

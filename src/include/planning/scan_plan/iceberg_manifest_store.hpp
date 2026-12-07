@@ -51,9 +51,6 @@ private:
 	vector<shared_ptr<IcebergDeleteManifestLoadState>> delete_manifest_loads DUCKDB_GUARDED_BY(delete_manifest_lock);
 
 	vector<IcebergManifestListEntry> committed_data_manifests DUCKDB_GUARDED_BY(lock);
-	//! Keep track of which manifests we had to eagerly load, so we can emit batches for them once the data scan is
-	//! started
-	vector<bool> eagerly_loaded_data_manifests DUCKDB_GUARDED_BY(lock);
 	vector<IcebergManifestListEntry> transaction_data_manifests DUCKDB_GUARDED_BY(lock);
 	unique_ptr<IcebergManifestScanningState> data_manifest_read_state DUCKDB_GUARDED_BY(lock);
 };

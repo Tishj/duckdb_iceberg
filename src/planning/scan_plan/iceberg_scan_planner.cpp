@@ -156,9 +156,11 @@ void IcebergScanPlanner::InitializeView(annotated_lock_guard<annotated_mutex> &g
 	GetScanPlanProvider().LoadManifestList();
 	IcebergFilePruner pruner(context, GetMetadata(), GetSchema(), table_filters);
 	auto &committed_data = GetScanPlanProvider().DataManifests();
+	// Inline V1 paths have no list summaries, and their spec ID is resolved by the manifest reader.
+	const bool inline_manifests = GetSnapshot().snapshot && !GetSnapshot().snapshot->manifests.empty();
 	for (auto &manifest : committed_data) {
 		data_manifests.emplace_back(data_manifests.size(), manifest);
-		data_manifest_matches.push_back(ManifestMayMatch(pruner, manifest));
+		data_manifest_matches.push_back(inline_manifests || ManifestMayMatch(pruner, manifest));
 	}
 	for (auto &manifest : GetScanPlanProvider().TransactionDataManifests()) {
 		auto &metadata = manifest.get().manifest_metadata;
@@ -212,16 +214,15 @@ IcebergScanPlanner::GetDataFile(idx_t file_id, annotated_lock_guard<annotated_mu
 			FinishScanTasks(guard);
 			return nullptr;
 		}
-		auto &batch = data_view_cursor.current_batch;
+		auto &batch = *data_view_cursor.current_batch;
 		auto &bound_manifest = data_manifests[batch.manifest_list_entry_idx];
-		auto &manifest_entries = bound_manifest.entry.GetManifestEntries();
 		auto &manifest_file = bound_manifest.entry.GetManifest();
 		if (!data_manifest_matches[batch.manifest_list_entry_idx]) {
-			data_view_cursor.current_batch_offset = batch.end_index;
+			data_view_cursor.current_batch_offset = batch.entries.size();
 		}
-		for (; data_view_cursor.current_batch_offset < batch.end_index && file_id >= data_manifest_entries.size();
+		for (; data_view_cursor.current_batch_offset < batch.entries.size() && file_id >= data_manifest_entries.size();
 		     data_view_cursor.current_batch_offset++) {
-			auto &manifest_entry = manifest_entries[data_view_cursor.current_batch_offset];
+			auto &manifest_entry = batch.entries[data_view_cursor.current_batch_offset].get();
 			auto &data_file = manifest_entry.data_file;
 			IcebergPartition partition {manifest_file.partition_spec_id, data_file.partition_info};
 			if (GetOptions().allow_moved_paths) {
@@ -251,8 +252,8 @@ IcebergScanPlanner::GetDataFile(idx_t file_id, annotated_lock_guard<annotated_mu
 			}
 			data_manifest_entries.push_back(bound_entry);
 		}
-		if (data_view_cursor.current_batch_offset >= batch.end_index) {
-			data_view_cursor.has_current_batch = false;
+		if (data_view_cursor.current_batch_offset >= batch.entries.size()) {
+			data_view_cursor.current_batch = nullptr;
 		}
 	}
 	return data_manifest_entries[file_id];
@@ -333,8 +334,13 @@ bool IcebergScanPlanner::HasInvalidatedFiles() const {
 }
 
 unique_ptr<NodeStatistics> IcebergScanPlanner::GetCardinality() const {
+	// Returning a null pointer asks the multi-file reader to enumerate files for a fallback estimate.
+	// V1 row counts are optional, so leave the estimate unknown without opening manifests.
+	if (GetMetadata().iceberg_version == 1) {
+		return make_uniq<NodeStatistics>();
+	}
 	//! The manifest counts still include the files replaced earlier in this transaction
-	if (GetMetadata().iceberg_version == 1 || HasInvalidatedFiles()) {
+	if (HasInvalidatedFiles()) {
 		return nullptr;
 	}
 	annotated_lock_guard<annotated_mutex> guard(shared_state->lock);
@@ -343,7 +349,7 @@ unique_ptr<NodeStatistics> IcebergScanPlanner::GetCardinality() const {
 	    IcebergScanStatistics(data_manifests, data_manifest_matches, delete_manifests, delete_manifest_matches)
 	        .EstimateCardinality();
 	if (!cardinality) {
-		return nullptr;
+		return make_uniq<NodeStatistics>();
 	}
 	return make_uniq<NodeStatistics>(*cardinality, *cardinality);
 }

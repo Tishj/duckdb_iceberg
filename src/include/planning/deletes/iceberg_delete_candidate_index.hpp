@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/metadata/manifest/iceberg_manifest.hpp"
+#include "duckdb/common/deque.hpp"
 
 namespace duckdb {
 
@@ -9,9 +10,9 @@ namespace duckdb {
 //! provider associations and transaction invalidations belong to the scan.
 class IcebergDeleteCandidateIndex {
 public:
-	IcebergDeleteCandidateIndex(ClientContext &context, vector<IcebergManifestEntry> entries,
+	IcebergDeleteCandidateIndex(ClientContext &context, deque<IcebergManifestEntry> entries,
 	                            const IcebergPartitionSpec &spec);
-	IcebergDeleteCandidateIndex(ClientContext &context, shared_ptr<const vector<IcebergManifestEntry>> entries,
+	IcebergDeleteCandidateIndex(ClientContext &context, shared_ptr<const deque<IcebergManifestEntry>> entries,
 	                            const IcebergPartitionSpec &spec);
 	~IcebergDeleteCandidateIndex();
 
@@ -19,7 +20,7 @@ public:
 	//! Keep the index alive while using these references.
 	vector<reference<const vector<idx_t>>> Lookup(const string &original_data_path, int32_t data_spec_id,
 	                                              const partition_value_map_t &partition_values) const;
-	const vector<IcebergManifestEntry> &Entries() const {
+	const deque<IcebergManifestEntry> &Entries() const {
 		return *entries;
 	}
 	//! Frozen index allocations only; the payload accounts for the shared entries.
@@ -29,7 +30,7 @@ private:
 	struct PartitionIndex;
 	bool TryPartitionKey(const partition_value_map_t &values, vector<Value> &key) const;
 
-	shared_ptr<const vector<IcebergManifestEntry>> entries;
+	shared_ptr<const deque<IcebergManifestEntry>> entries;
 	int32_t spec_id;
 	vector<uint64_t> partition_fields;
 	vector<LogicalType> partition_types;

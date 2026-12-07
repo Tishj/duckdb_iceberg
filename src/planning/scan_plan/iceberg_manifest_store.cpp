@@ -109,71 +109,14 @@ void IcebergManifestStore::LoadManifestList() {
 		for (auto &manifest_list_entry : manifest_list_entries) {
 			auto content = manifest_list_entry.GetFile().content;
 			if (content == IcebergManifestContentType::DATA) {
+				auto &manifest = manifest_list_entry.GetManifest();
+				if (manifest_list_entry.HasManifestEntries() && (!manifest.counts || !manifest.counts->Complete())) {
+					manifest.SetCountsFromEntries(manifest_list_entry.GetManifestEntries());
+				}
 				committed_data_manifests.push_back(std::move(manifest_list_entry));
 			} else {
 				D_ASSERT(content == IcebergManifestContentType::DELETE);
 				committed_delete_manifests.push_back(std::move(manifest_list_entry));
-			}
-		}
-
-		auto &data_manifests = committed_data_manifests;
-		eagerly_loaded_data_manifests.resize(data_manifests.size(), false);
-		vector<idx_t> manifests_to_eagerly_load;
-		idx_t max_reserved_entries = DEFAULT_MAX_RESERVED_MANIFEST_ENTRIES;
-		Value max_reserved_setting;
-		if (context.context.TryGetCurrentSetting(MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE, max_reserved_setting) &&
-		    !max_reserved_setting.IsNull()) {
-			max_reserved_entries = max_reserved_setting.GetValue<uint64_t>();
-		}
-		for (idx_t manifest_idx = 0; manifest_idx < data_manifests.size(); manifest_idx++) {
-			auto &list_entry = data_manifests[manifest_idx];
-			auto &manifest = list_entry.GetManifest();
-			if (list_entry.HasManifestEntries()) {
-				eagerly_loaded_data_manifests[manifest_idx] = true;
-				if (!manifest.counts || !manifest.counts->Complete()) {
-					manifest.SetCountsFromEntries(list_entry.GetManifestEntries());
-				}
-				continue;
-			}
-
-			auto &counts = manifest.counts;
-			if (!counts || !counts->FilesComplete()) {
-				manifests_to_eagerly_load.push_back(manifest_idx);
-				continue;
-			}
-
-			idx_t reserve_size =
-			    *counts->existing_files_count + *counts->added_files_count + *counts->deleted_files_count;
-			//! Every entry takes at least one byte of the manifest: counts beyond its length cannot be reserved
-			//! exactly, so load the manifest eagerly like one without counts
-			auto manifest_length = list_entry.GetFile().manifest_length;
-			if (manifest_length > 0 && reserve_size > static_cast<idx_t>(manifest_length)) {
-				manifests_to_eagerly_load.push_back(manifest_idx);
-				continue;
-			}
-			if (reserve_size > max_reserved_entries) {
-				throw InvalidConfigurationException(
-				    "Manifest '%s' declares %llu entries in the manifest list, which exceeds the current limit of %llu "
-				    "entries reserved per manifest. Raise the limit with SET %s (the maximum is %llu)",
-				    list_entry.GetFile().manifest_path, reserve_size, max_reserved_entries,
-				    MAX_RESERVED_MANIFEST_ENTRIES_CONFIG_VARIABLE, MAX_MAX_RESERVED_MANIFEST_ENTRIES);
-			}
-			// Reserve only selected cache misses, immediately before their Avro scan.
-		}
-
-		if (!manifests_to_eagerly_load.empty()) {
-			auto scan = AvroScan::ScanManifest(context.snapshot, data_manifests, context.options, context.fs,
-			                                   context.path, context.metadata, context.context, nullptr,
-			                                   manifests_to_eagerly_load, context.file_secret);
-			auto reader = make_uniq<manifest_file::ManifestReader>(*scan);
-			while (!reader->Finished()) {
-				reader->Read();
-			}
-			scan->Complete();
-			for (auto manifest_idx : manifests_to_eagerly_load) {
-				auto &manifest = data_manifests[manifest_idx];
-				manifest.GetManifest().SetCountsFromEntries(manifest.GetManifestEntries());
-				eagerly_loaded_data_manifests[manifest_idx] = true;
 			}
 		}
 	}
@@ -226,9 +169,9 @@ void IcebergManifestStore::StartDataManifestScan(const vector<bool> &matching_ma
 		if (!matching_manifests[manifest_idx]) {
 			continue;
 		}
-		if (eagerly_loaded_data_manifests[manifest_idx]) {
-			auto &manifest = committed_data_manifests[manifest_idx];
-			read_state.PushBatch(ManifestReadBatch {manifest_idx, 0, manifest.GetManifestEntries().size()});
+		auto &manifest = committed_data_manifests[manifest_idx];
+		if (manifest.HasManifestEntries()) {
+			read_state.PushBatch(manifest_idx, manifest.GetManifestEntries());
 		} else {
 			selected_committed_manifests.push_back(manifest_idx);
 		}
@@ -240,7 +183,7 @@ void IcebergManifestStore::StartDataManifestScan(const vector<bool> &matching_ma
 			continue;
 		}
 		auto &manifest = transaction_data_manifests[transaction_idx];
-		read_state.PushBatch(ManifestReadBatch {manifest_idx, 0, manifest.GetManifestEntries().size()});
+		read_state.PushBatch(manifest_idx, manifest.GetManifestEntries());
 	}
 
 	if (!selected_committed_manifests.empty()) {
@@ -452,7 +395,7 @@ bool IcebergManifestStore::DeleteFileIsInvalidated(const IcebergFileIdentity &fi
 }
 
 bool IcebergManifestStore::TryGetNextBatch(IcebergDataViewCursor &cursor) {
-	if (cursor.has_current_batch || read_state.TryReadBatch(cursor)) {
+	if (cursor.current_batch || read_state.TryReadBatch(cursor)) {
 		return true;
 	}
 	if (!data_manifest_read_state) {

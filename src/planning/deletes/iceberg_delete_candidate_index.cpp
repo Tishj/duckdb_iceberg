@@ -100,14 +100,14 @@ static bool CanGroupPartitionType(const LogicalType &type) {
 	}
 }
 
-IcebergDeleteCandidateIndex::IcebergDeleteCandidateIndex(ClientContext &context, vector<IcebergManifestEntry> entries_p,
+IcebergDeleteCandidateIndex::IcebergDeleteCandidateIndex(ClientContext &context, deque<IcebergManifestEntry> entries_p,
                                                          const IcebergPartitionSpec &spec)
-    : IcebergDeleteCandidateIndex(context, make_shared_ptr<const vector<IcebergManifestEntry>>(std::move(entries_p)),
+    : IcebergDeleteCandidateIndex(context, make_shared_ptr<const deque<IcebergManifestEntry>>(std::move(entries_p)),
                                   spec) {
 }
 
 IcebergDeleteCandidateIndex::IcebergDeleteCandidateIndex(ClientContext &context,
-                                                         shared_ptr<const vector<IcebergManifestEntry>> entries_p,
+                                                         shared_ptr<const deque<IcebergManifestEntry>> entries_p,
                                                          const IcebergPartitionSpec &spec)
     : entries(std::move(entries_p)), spec_id(spec.spec_id) {
 	if (!spec.IsUnpartitioned()) {

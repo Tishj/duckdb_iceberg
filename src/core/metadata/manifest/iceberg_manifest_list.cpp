@@ -266,7 +266,8 @@ IcebergManifestCounts IcebergManifestCounts::Zero() {
 	return result;
 }
 
-vector<IcebergManifestEntry> IcebergManifestFile::PrepareEntriesForRewrite(vector<IcebergManifestEntry> entries) const {
+vector<IcebergManifestEntry>
+IcebergManifestFile::PrepareEntriesForRewrite(deque<IcebergManifestEntry> &&entries) const {
 	auto next_row_id = content == IcebergManifestContentType::DATA ? first_row_id : nullopt;
 	vector<IcebergManifestEntry> result;
 	result.reserve(entries.size());
@@ -295,12 +296,13 @@ vector<IcebergManifestEntry> IcebergManifestFile::PrepareEntriesForRewrite(vecto
 		}
 		result.push_back(std::move(entry));
 	}
+	(void)std::move(entries);
 	return result;
 }
 
-void IcebergManifest::SetCountsFromEntries(const vector<IcebergManifestEntry> &entries) {
-	counts = IcebergManifestCounts::Zero();
-	auto &manifest_counts = *counts;
+template <class ENTRIES>
+static IcebergManifestCounts CountManifestEntries(const ENTRIES &entries) {
+	auto manifest_counts = IcebergManifestCounts::Zero();
 	for (const auto &entry : entries) {
 		switch (entry.status) {
 		case IcebergManifestEntryStatusType::ADDED:
@@ -319,6 +321,11 @@ void IcebergManifest::SetCountsFromEntries(const vector<IcebergManifestEntry> &e
 			throw InvalidConfigurationException("Invalid manifest entry status");
 		}
 	}
+	return manifest_counts;
+}
+
+void IcebergManifest::SetCountsFromEntries(const deque<IcebergManifestEntry> &entries) {
+	counts = CountManifestEntries(entries);
 }
 
 IcebergManifest IcebergManifest::CreateFromEntries(ClientContext &context, sequence_number_t sequence_number,
@@ -333,7 +340,7 @@ IcebergManifest IcebergManifest::CreateFromEntries(ClientContext &context, seque
 		manifest.first_row_id = first_row_id;
 	}
 
-	manifest.SetCountsFromEntries(manifest_entries);
+	manifest.counts = CountManifestEntries(manifest_entries);
 
 	for (const auto &manifest_entry : manifest_entries) {
 		const auto &data_file = manifest_entry.data_file;
