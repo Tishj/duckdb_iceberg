@@ -16,7 +16,8 @@ LogicalType IcebergGeographyType::Get(const string &iceberg_type) {
 		StringUtil::Trim(algorithm);
 		const auto name = StringUtil::Lower(algorithm);
 		if (name != "spherical" && name != "vincenty" && name != "thomas" && name != "andoyer" && name != "karney") {
-			throw InvalidConfigurationException("Unknown Iceberg geography edge-interpolation algorithm: %s", algorithm);
+			throw InvalidConfigurationException("Unknown Iceberg geography edge-interpolation algorithm: %s",
+			                                    algorithm);
 		}
 	}
 	return LogicalType(LogicalTypeId::BLOB).WithAlias(iceberg_type);
