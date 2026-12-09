@@ -11,7 +11,7 @@ CREATE MACRO geography_metadata(algorithm) AS (
 	FROM read_text('{WORKING_DIRECTORY}/data/persistent/variant_null_value/metadata/v1.metadata.json')
 );
 
-foreach algorithm spherical vincenty thomas andoyer karney
+foreach algorithm spherical vincenty thomas andoyer karney KaRnEy
 
 statement ok
 COPY (SELECT geography_metadata('{algorithm}'))
