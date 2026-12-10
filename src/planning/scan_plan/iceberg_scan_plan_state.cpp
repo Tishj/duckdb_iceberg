@@ -63,6 +63,13 @@ void IcebergScanPlanState::FreezeConfiguration() {
 	configuration_frozen = true;
 }
 
+void IcebergScanPlanState::RequireCompleteDeleteFiles() {
+	if (!configuration.complete_delete_files) {
+		RequireConfigurable();
+		configuration.complete_delete_files = true;
+	}
+}
+
 IcebergScanPlanState::~IcebergScanPlanState() = default;
 
 IcebergEqualityDeleteBounds &IcebergScanPlanState::GetEqualityDeleteBounds(idx_t manifest_idx, idx_t entry_idx) {
@@ -93,9 +100,10 @@ IcebergScanPlanProvider &IcebergScanPlanState::GetScanPlanProvider(const Iceberg
 		                                     scan_info.schema,
 		                                     scan_info.transaction_data.get(),
 		                                     scan_info.file_secret};
-		scan_plan_provider =
-		    IcebergScanPlanProvider::Create(*this, std::move(plan_context), configuration.table, filters, scan_order,
-		                                    configuration.server_side_planning_enabled);
+		IcebergTableFilters unfiltered;
+		scan_plan_provider = IcebergScanPlanProvider::Create(*this, std::move(plan_context), configuration.table,
+		                                                     configuration.complete_delete_files ? unfiltered : filters,
+		                                                     scan_order, configuration.server_side_planning_enabled);
 	}
 	return *scan_plan_provider;
 }

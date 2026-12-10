@@ -52,8 +52,11 @@ numbers, and earlier snapshots retain their original rows.
 
 For a leaf entry, the new root marks the old entry's position in the leaf's
 `manifest_info.dv` and `tracking.replaced_positions`. A new Parquet leaf holds
-the updated entries. If any matching data file is tracked in a legacy Avro
-manifest, or a legacy delete file would need to be retired, the entire commit fails.
+the updated entries. On upgraded tables, the same mechanism applies to legacy
+Avro data manifests, including when `DELETE` creates the first V4 root. The
+new vector incorporates applicable legacy position deletes. If a matched data
+file already has a deletion vector in a legacy delete manifest, `DELETE`
+raises a not-implemented error and publishes no changes.
 
 With `write.delete.isolation-level='snapshot'`, a conflicting delete commit
 can retry over concurrent appends, including an append that moved a target
