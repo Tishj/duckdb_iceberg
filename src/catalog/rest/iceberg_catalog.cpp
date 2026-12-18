@@ -117,6 +117,12 @@ void LoadTableResultCache::EvictIfCurrent(const IcebergTable &table) {
 	tables.erase(it);
 }
 
+void LoadTableResultCache::Evict(const IcebergEntryId &table_id) {
+	annotated_lock_guard<annotated_mutex> guard(lock);
+	InvalidateLoads(table_id);
+	tables.erase(table_id);
+}
+
 IcebergCatalog::IcebergCatalog(AttachedDatabase &db_p, AccessMode access_mode,
                                unique_ptr<IcebergAuthorization> auth_handler, IcebergAttachOptions &attach_options_p,
                                const optional<Identifier> &default_schema)

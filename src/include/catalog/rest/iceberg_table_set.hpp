@@ -13,7 +13,6 @@
 
 namespace duckdb {
 struct CreateTableInfo;
-struct DropInfo;
 class IcebergSchemaEntry;
 class IcebergTransaction;
 class LoadTableCachePublication;
@@ -27,8 +26,8 @@ public:
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, const EntryLookupInfo &lookup);
 	void Scan(ClientContext &context, const std::function<void(CatalogEntry &)> &callback);
 	void ScanTables(ClientContext &context, const std::function<void(IcebergTable &)> &callback);
-	void DropEntry(ClientContext &context, DropInfo &info, bool delete_entry);
-	void RenameEntry(const string &name, const string &new_name, IcebergTable &&new_table);
+	//! Discard both the listing entry and any cached LoadTable response for this name.
+	void InvalidateEntry(const string &name);
 	static IcebergTable &CreateNewEntry(ClientContext &context, IcebergCatalog &catalog, IcebergSchemaEntry &schema,
 	                                    CreateTableInfo &info);
 	static void ReplaceDefinition(ClientContext &context, IcebergTable &table_info, const CreateTableInfo &info);
@@ -45,8 +44,6 @@ private:
 	IcebergTableSchemaVersion &GetOrCreateDummy(IcebergTable &table_info) const DUCKDB_REQUIRES(entry_lock);
 	void LoadEntriesInternal(ClientContext &context) DUCKDB_REQUIRES(entry_lock);
 	void ApplyListResult(IcebergListTablesResult tables) DUCKDB_REQUIRES(entry_lock);
-	shared_ptr<IcebergTable> CreateEntryInternal(const string &name, IcebergTable &&table,
-	                                             shared_ptr<IcebergTable> &old_entry) DUCKDB_REQUIRES(entry_lock);
 
 public:
 	//! return true if request to LoadTableInformation was successful and entry has been filled

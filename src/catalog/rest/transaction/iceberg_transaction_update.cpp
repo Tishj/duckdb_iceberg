@@ -52,8 +52,8 @@ IcebergTransactionDeleteUpdate::~IcebergTransactionDeleteUpdate() {
 }
 
 IcebergTransactionRenameUpdate::IcebergTransactionRenameUpdate(IcebergTransaction &transaction, IcebergTable &table,
-                                                               IcebergTable &new_table, const string &new_name)
-    : transaction(transaction), table(table), new_table(new_table), new_name(new_name) {
+                                                               const string &new_name)
+    : transaction(transaction), table(table), new_name(new_name) {
 }
 IcebergTransactionRenameUpdate::~IcebergTransactionRenameUpdate() {
 }

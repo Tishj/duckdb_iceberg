@@ -172,10 +172,6 @@ optional_ptr<CatalogEntry> IcebergSchemaEntry::CreateTable(CatalogTransaction tr
 }
 
 void IcebergSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	DropEntry(context, info, false);
-}
-
-void IcebergSchemaEntry::DropEntry(ClientContext &context, DropInfo &info, bool delete_entry) {
 	info.SetQualifiedName(catalog.Cast<IcebergCatalog>().FoldName(info.GetQualifiedName()));
 	auto entry_name = info.GetQualifiedName().Name().GetIdentifierName();
 
@@ -216,20 +212,23 @@ void IcebergSchemaEntry::DropEntry(ClientContext &context, DropInfo &info, bool 
 			throw CatalogException("View %s does not exist", entry_name);
 		}
 
-		if (delete_entry) {
-			transaction.InvalidateViewEntry(view_id);
-		} else {
-			transaction.VerifyCanAddRequest(IcebergTransaction::RequestType::VIEW);
-			transaction.deleted_views.insert(std::move(view_id));
-		}
+		transaction.VerifyCanAddRequest(IcebergTransaction::RequestType::VIEW);
+		transaction.deleted_views.insert(std::move(view_id));
 		return;
 	}
 	case CatalogType::TABLE_ENTRY: {
 		EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(entry_name)));
-		if (!tables.GetEntry(context, lookup) && tables.GetViewEntry(context, entry_name)) {
-			throw CatalogException("Existing object \"%s\" is of type View, trying to drop type Table", entry_name);
+		auto entry = tables.GetEntry(context, lookup);
+		if (!entry) {
+			if (tables.GetViewEntry(context, entry_name)) {
+				throw CatalogException("Existing object \"%s\" is of type View, trying to drop type Table", entry_name);
+			}
+			if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+				return;
+			}
+			throw CatalogException("Table %s does not exist", entry_name);
 		}
-		tables.DropEntry(context, info, delete_entry);
+		IcebergTransaction::Get(context, catalog).DeleteTable(entry->Cast<IcebergTableSchemaVersion>().table_info);
 		return;
 	}
 	default:

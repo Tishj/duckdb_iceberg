@@ -42,14 +42,12 @@ public:
 //! Rename a table
 struct IcebergTransactionRenameUpdate {
 public:
-	IcebergTransactionRenameUpdate(IcebergTransaction &transaction, IcebergTable &table, IcebergTable &new_table,
-	                               const string &new_name);
+	IcebergTransactionRenameUpdate(IcebergTransaction &transaction, IcebergTable &table, const string &new_name);
 	~IcebergTransactionRenameUpdate();
 
 public:
 	IcebergTransaction &transaction;
 	reference<IcebergTable> table;
-	reference<IcebergTable> new_table;
 	string new_name;
 };
 

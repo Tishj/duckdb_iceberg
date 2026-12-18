@@ -99,6 +99,8 @@ public:
 
 	//! Evict only if the table was initialized from the result that is still cached for its key.
 	void EvictIfCurrent(const IcebergTable &table);
+	//! Invalidate all generations and outstanding loads when a catalog name changes identity.
+	void Evict(const IcebergEntryId &table_id);
 
 private:
 	friend class LoadTableCachePublication;

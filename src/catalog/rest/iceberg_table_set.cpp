@@ -3,7 +3,6 @@
 
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
-#include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/common/enums/http_status_code.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -263,43 +262,10 @@ void IcebergTableSet::ScanTables(ClientContext &context, const std::function<voi
 	}
 }
 
-void IcebergTableSet::DropEntry(ClientContext &context, DropInfo &info, bool delete_entry) {
+void IcebergTableSet::InvalidateEntry(const string &name) {
 	annotated_lock_guard<annotated_mutex> lock(entry_lock);
-	auto table_name = info.GetQualifiedName().Name();
-	auto entry = entries.find(table_name.GetIdentifierName());
-	if (entry == entries.end()) {
-		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
-			return;
-		}
-		throw CatalogException("Table %s does not exist", table_name);
-	}
-	if (info.cascade) {
-		throw NotImplementedException("DROP TABLE <table_name> CASCADE is not supported for Iceberg tables currently");
-	}
-	if (delete_entry) {
-		entries.erase(entry);
-		return;
-	}
-
-	// Add the table to the transaction's deleted tables.
-	auto &transaction = IcebergTransaction::Get(context, catalog).Cast<IcebergTransaction>();
-	auto &table = transaction.DeleteTable(*entry->second);
-	//! FIXME: Schema versions point back to their IcebergTable and must be reinitialized after the copy.
-	table.InitSchemaVersions();
-}
-
-void IcebergTableSet::RenameEntry(const string &name, const string &new_name, IcebergTable &&new_table) {
-	annotated_lock_guard<annotated_mutex> lock(entry_lock);
-	auto source = entries.find(name);
-	if (source == entries.end()) {
-		throw CatalogException("Table %s does not exist", name);
-	}
-	entries.erase(source);
-	shared_ptr<IcebergTable> old_version;
-	CreateEntryInternal(new_name, std::move(new_table), old_version);
-	if (old_version) {
-		throw TransactionException("Table %s was already created by a different transaction!", new_name);
-	}
+	entries.erase(name);
+	catalog.Cast<IcebergCatalog>().table_request_cache.Evict(schema.GetEntryId(name));
 }
 
 void IcebergTableSet::LoadEntriesInternal(ClientContext &context) {
@@ -369,16 +335,6 @@ Value IcebergTableSet::ParseTableProperty(TableFunctionBinder &binder, ClientCon
 		                            type.ToString());
 	}
 	return std::move(*casted_val);
-}
-
-shared_ptr<IcebergTable> IcebergTableSet::CreateEntryInternal(const string &name, IcebergTable &&table,
-                                                              shared_ptr<IcebergTable> &old_entry) {
-	auto &entry = entries[name];
-	old_entry = std::move(entry);
-	entry = make_shared_ptr<IcebergTable>(std::move(table));
-	// The moved schema versions still point at the moved-from table, which the committing transaction frees.
-	entry->InitSchemaVersions();
-	return entry;
 }
 
 IcebergTable &IcebergTableSet::CreateNewEntry(ClientContext &context, IcebergCatalog &catalog,

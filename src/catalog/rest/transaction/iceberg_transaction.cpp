@@ -11,7 +11,6 @@
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/storage/table/update_state.hpp"
-#include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/common/json_document.hpp"
@@ -699,12 +698,34 @@ void IcebergTransaction::DoTableUpdates(IcebergTransactionAlterUpdate &alter_upd
 	}
 }
 
+static void VerifyTableIdentity(ClientContext &context, const IcebergTable &table) {
+	// DROP and RENAME address the source by name. Bypass the cache to detect a replacement before sending the
+	// mutation. The REST endpoints cannot enforce the UUID against a replacement racing the mutation itself.
+	auto current = IRCAPI::GetTable(context, table.catalog, table.schema, table.name);
+	if (current.error_ && current.status_ != HTTPStatusCode::NotFound_404) {
+		throw HTTPException(StringUtil::Format("Could not verify the UUID of table \"%s\": %s (%s)",
+		                                       table.GetEntryId().ToString(), current.error_->_error.message,
+		                                       EnumUtil::ToString(current.status_)));
+	}
+	const auto &expected_uuid = table.GetMetadata().table_uuid;
+	if (!current.error_ && !expected_uuid.empty() && current.result_->result.metadata.table_uuid == expected_uuid) {
+		return;
+	}
+	table.schema.tables.InvalidateEntry(table.name);
+	if (current.error_) {
+		throw TransactionException("Conflict on table \"%s\": the source table no longer exists",
+		                           table.GetEntryId().ToString());
+	}
+	throw TransactionException("Conflict on table \"%s\": cannot confirm source UUID (expected \"%s\", found \"%s\")",
+	                           table.GetEntryId().ToString(), expected_uuid,
+	                           current.result_->result.metadata.table_uuid);
+}
+
 void IcebergTransaction::DoTableRename(IcebergTransactionRenameUpdate &rename_update, ClientContext &context) {
 	auto &original_table = rename_update.table.get();
 	auto &schema = original_table.schema;
 	auto &table_name = original_table.name;
-	auto new_name = rename_update.new_name;
-	auto &new_table = rename_update.new_table.get();
+	auto &new_name = rename_update.new_name;
 
 	rest_api_objects::RenameTableRequest request;
 	request.source._namespace.value = schema.namespace_items;
@@ -712,15 +733,12 @@ void IcebergTransaction::DoTableRename(IcebergTransactionRenameUpdate &rename_up
 	request.destination._namespace.value = schema.namespace_items;
 	request.destination.name = new_name;
 	auto transaction_json = RESTObjectToJSONString(request);
+	VerifyTableIdentity(context, original_table);
 	IRCAPI::CommitTableRename(context, catalog, transaction_json);
 
-	if (catalog.attach_options.max_table_staleness_micros.IsValid()) {
-		//! The shared cache must only change once the catalog rename is durable.
-		catalog.table_request_cache.EvictIfCurrent(original_table);
-		catalog.table_request_cache.EvictIfCurrent(new_table);
-	}
-
-	schema.tables.RenameEntry(table_name, new_name, std::move(new_table));
+	// The catalog confirmed the rename. Either name may already have been refreshed or evicted locally.
+	schema.tables.InvalidateEntry(table_name);
+	schema.tables.InvalidateEntry(new_name);
 }
 
 void IcebergTransaction::DoMultiTableCommitUpdates(IcebergTransactionAlterUpdate &alter_update,
@@ -800,18 +818,10 @@ void IcebergTransaction::DoSingleTableCommitUpdates(IcebergTransactionAlterUpdat
 }
 
 void IcebergTransaction::DoTableDeletes(IcebergTransactionDeleteUpdate &delete_update, ClientContext &context) {
-	auto &ic_catalog = catalog.Cast<IcebergCatalog>();
 	auto &table = delete_update.deleted_table.get();
-	auto &table_name = table.name;
-	IRCAPI::CommitTableDelete(context, catalog, table.schema.namespace_items, table_name);
-	// remove the load table result
-	ic_catalog.table_request_cache.EvictIfCurrent(table);
-	// remove the table entry from the catalog
-	DropInfo drop_info;
-	drop_info.type = CatalogType::TABLE_ENTRY;
-	drop_info.GetQualifiedNameMutable() = Identifier(table_name);
-	drop_info.if_not_found = OnEntryNotFound::RETURN_NULL;
-	table.schema.DropEntry(context, drop_info, true);
+	VerifyTableIdentity(context, table);
+	IRCAPI::CommitTableDelete(context, catalog, table.schema.namespace_items, table.name);
+	table.schema.tables.InvalidateEntry(table.name);
 }
 
 void IcebergTransaction::DoSchemaCreates(ClientContext &context) {
@@ -1204,36 +1214,24 @@ IcebergTransactionAlterUpdate &IcebergTransaction::GetOrCreateAlter() {
 
 IcebergTable &IcebergTransaction::DeleteTable(IcebergTable &table) {
 	VerifyCanAddRequest(RequestType::TABLE);
-	auto table_id = table.GetEntryId();
-	auto state = GetLatestTableState(table_id);
-
-	if (!state) {
-		state = GetOrCreateTransactionTableState(table);
-	}
-	auto &deleted_table = state->GetOrCreateTransactionInfo(*this);
-	state->SetStatus(IcebergTableStatus::DROPPED);
+	auto &state = GetOrCreateTransactionTableState(table);
+	auto &deleted_table = state.GetOrCreateTransactionInfo(*this);
+	state.SetStatus(IcebergTableStatus::DROPPED);
 	transaction_update.emplace<IcebergTransactionDeleteUpdate>(*this, deleted_table);
-	return state->GetInfo();
+	return deleted_table;
 }
 
 IcebergTable &IcebergTransaction::RenameTable(IcebergTable &table, const string &new_name) {
 	VerifyCanAddRequest(RequestType::TABLE);
-	auto table_id = table.GetEntryId();
-	auto state = GetLatestTableState(table_id);
-
-	if (!state) {
-		state = GetOrCreateTransactionTableState(table);
-	}
-	state->SetStatus(IcebergTableStatus::RENAMED);
-	auto &source_table = state->GetInfo();
+	auto &state = GetOrCreateTransactionTableState(table);
+	state.SetStatus(IcebergTableStatus::RENAMED);
+	auto &source_table = state.GetInfo();
 	auto new_table = source_table.Copy();
 	new_table.name = new_name;
 	auto new_table_id = new_table.GetEntryId();
-	auto &new_state = SetTransactionTableState(new_table_id, std::move(new_table), IcebergTableStatus::ALIVE);
-
-	//! Create the rename update, creating the new IcebergTable in the process
-	transaction_update.emplace<IcebergTransactionRenameUpdate>(*this, source_table, new_state.GetInfo(), new_name);
-	return state->GetInfo();
+	SetTransactionTableState(new_table_id, std::move(new_table), IcebergTableStatus::ALIVE);
+	transaction_update.emplace<IcebergTransactionRenameUpdate>(*this, source_table, new_name);
+	return source_table;
 }
 
 void ApplyTableUpdate(unique_lock<mutex> &table_update_guard, IcebergTable &table_info,

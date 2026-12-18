@@ -1,0 +1,215 @@
+# name: test/sql/local/native_catalog/stale_table_ddl.test
+# description: Staged DROP and RENAME verify the source UUID before mutating the catalog
+# group: [native_catalog]
+
+require-env CATALOG_TEST_CONFIG_SETUP mock
+
+include test/sql/init_requires
+
+require json
+
+statement ok
+ATTACH '' AS cached (TYPE ICEBERG, URI 'http://iceberg-mock.invalid',
+	AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none', STAGE_CREATE_TABLES true,
+	MAX_TABLE_STALENESS '1 hour');
+
+statement ok
+CREATE TEMP MACRO catalog_table(table_name) AS TABLE
+SELECT status, json_extract_string(body, '$.metadata."table-uuid"') AS uuid
+FROM iceberg_test_catalog_request('GET', '/v1/namespaces/default/tables/' || table_name, NULL);
+
+statement ok
+CREATE TEMP VIEW ddl_requests AS
+SELECT count(*) FILTER (WHERE method = 'GET' AND path LIKE '/v1/namespaces/default/tables/%') AS loads,
+	count(*) FILTER (WHERE method = 'DELETE' OR (method = 'POST' AND path = '/v1/tables/rename')) AS mutations
+FROM read_json_auto('{TEMP_DIR}/iceberg-native/*/requests.jsonl');
+
+# Run with both connections sharing the cached attachment, then with an independent writer
+# whose changes leave the DDL connection's warm cache untouched.
+foreach writer cached my_datalake
+
+foreach ddl drop rename
+
+foreach change replace missing append
+
+statement ok
+CREATE TABLE {writer}.default.{ddl}_{change}_src AS SELECT 1 AS id;
+
+statement ok
+SET VARIABLE original_uuid = (SELECT uuid FROM catalog_table('{ddl}_{change}_src'));
+
+# Warm the DDL connection's cache before it stages the operation.
+query I ddl_conn
+SELECT id FROM cached.default.{ddl}_{change}_src;
+----
+1
+
+statement ok ddl_conn
+BEGIN;
+
+onlyif ddl=drop
+statement ok ddl_conn
+DROP TABLE cached.default.{ddl}_{change}_src;
+
+onlyif ddl=rename
+statement ok ddl_conn
+ALTER TABLE cached.default.{ddl}_{change}_src RENAME TO {ddl}_{change}_dst;
+
+skipif change=append
+statement ok
+DROP TABLE {writer}.default.{ddl}_{change}_src;
+
+onlyif change=replace
+statement ok
+CREATE TABLE {writer}.default.{ddl}_{change}_src AS SELECT 42 AS id;
+
+onlyif change=replace
+statement ok
+SET VARIABLE replacement_uuid = (SELECT uuid FROM catalog_table('{ddl}_{change}_src'));
+
+# An append changes the metadata location but preserves the UUID. Reading it through the
+# shared attachment caches a newer generation that the DROP or RENAME must also invalidate.
+onlyif change=append
+statement ok
+INSERT INTO {writer}.default.{ddl}_{change}_src VALUES (2);
+
+onlyif change=append
+query I
+SELECT id FROM {writer}.default.{ddl}_{change}_src ORDER BY id;
+----
+1
+2
+
+statement ok
+SET VARIABLE before_commit = (SELECT ddl_requests FROM ddl_requests);
+
+onlyif change=replace
+statement error ddl_conn
+COMMIT;
+----
+cannot confirm source UUID
+
+onlyif change=missing
+statement error ddl_conn
+COMMIT;
+----
+the source table no longer exists
+
+onlyif change=append
+statement ok ddl_conn
+COMMIT;
+
+# Only the committing connection acts between the two journal readings.
+skipif change=append
+query II
+SELECT loads - getvariable('before_commit').loads, mutations - getvariable('before_commit').mutations FROM ddl_requests;
+----
+1	0
+
+onlyif change=append
+query II
+SELECT loads - getvariable('before_commit').loads, mutations - getvariable('before_commit').mutations FROM ddl_requests;
+----
+1	1
+
+onlyif change=replace
+query III
+SELECT status, uuid = getvariable('replacement_uuid'), uuid <> getvariable('original_uuid')
+FROM catalog_table('{ddl}_{change}_src');
+----
+200	true	true
+
+onlyif change=replace
+query I ddl_conn
+SELECT id FROM cached.default.{ddl}_{change}_src;
+----
+42
+
+skipif change=replace
+query I
+SELECT status FROM catalog_table('{ddl}_{change}_src');
+----
+404
+
+skipif change=replace
+statement error ddl_conn
+SELECT id FROM cached.default.{ddl}_{change}_src;
+----
+does not exist
+
+query I
+SELECT status = CASE WHEN '{ddl}' = 'rename' AND '{change}' = 'append' THEN 200 ELSE 404 END
+FROM catalog_table('{ddl}_{change}_dst');
+----
+true
+
+onlyif ddl=rename
+onlyif change=append
+query I
+SELECT uuid = getvariable('original_uuid') FROM catalog_table('{ddl}_{change}_dst');
+----
+true
+
+onlyif ddl=rename
+onlyif change=append
+query I ddl_conn
+SELECT id FROM cached.default.{ddl}_{change}_dst ORDER BY id;
+----
+1
+2
+
+statement ok
+DROP TABLE IF EXISTS cached.default.{ddl}_{change}_src;
+
+statement ok
+DROP TABLE IF EXISTS cached.default.{ddl}_{change}_dst;
+
+endloop
+
+endloop
+
+endloop
+
+# A second connection performs the same rename, evicting the shared source entry.
+statement ok
+CREATE TABLE cached.default.evicted_src AS SELECT 73 AS id;
+
+statement ok ddl_conn
+BEGIN;
+
+statement ok ddl_conn
+ALTER TABLE cached.default.evicted_src RENAME TO evicted_dst;
+
+statement ok
+ALTER TABLE cached.default.evicted_src RENAME TO evicted_dst;
+
+query I
+SELECT id FROM cached.default.evicted_dst;
+----
+73
+
+# Move the original UUID back at the server and append through the independent attachment.
+# The DDL connection's table set still lacks the source and its destination cache holds only row 73.
+query I
+SELECT status FROM iceberg_test_catalog_request('POST', '/v1/tables/rename',
+	'{"source":{"namespace":["default"],"name":"evicted_dst"},
+	  "destination":{"namespace":["default"],"name":"evicted_src"}}');
+----
+204
+
+statement ok
+INSERT INTO my_datalake.default.evicted_src VALUES (74);
+
+statement ok ddl_conn
+COMMIT;
+
+query I fresh
+SELECT id FROM cached.default.evicted_dst ORDER BY id;
+----
+73
+74
+
+query I
+SELECT status FROM catalog_table('evicted_src');
+----
+404
