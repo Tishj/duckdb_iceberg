@@ -53,9 +53,7 @@ void IcebergAddSnapshot::Merge(IcebergAddSnapshot &other) {
 	if (operation != other.operation) {
 		operation = IcebergSnapshotOperationType::OVERWRITE;
 	}
-	for (auto &manifest : other.pending_manifests) {
-		AddPendingManifest(std::move(manifest));
-	}
+	pending_manifests.splice(pending_manifests.end(), other.pending_manifests);
 }
 
 void IcebergAddSnapshot::SetManifestDeletes(VersionedIcebergManifestDeletes manifest_deletes_p) {
@@ -66,7 +64,7 @@ void IcebergAddSnapshot::SetSummaryProperty(const string &key, const string &val
 	summary_properties[key] = value;
 }
 
-const vector<IcebergPendingManifest> &IcebergAddSnapshot::GetPendingManifests() const {
+const list<IcebergPendingManifest> &IcebergAddSnapshot::GetPendingManifests() const {
 	return pending_manifests;
 }
 

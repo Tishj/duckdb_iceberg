@@ -86,8 +86,8 @@ void IcebergManifestStore::LoadManifestList() {
 		auto &fs = context.fs;
 
 		vector<IcebergManifestListEntry> manifest_list_entries;
-		if (context.transaction_data && !context.transaction_data->alters.empty()) {
-			manifest_list_entries = context.transaction_data->existing_manifest_list;
+		if (context.transaction_data && context.transaction_data->HasPendingSnapshots()) {
+			manifest_list_entries = context.transaction_data->GetExistingManifestList();
 		} else {
 			if (!snapshot.manifests.empty()) {
 				IcebergManifestList::LoadManifestFiles(snapshot_info, metadata, context.context, manifest_list_entries,
@@ -179,24 +179,20 @@ void IcebergManifestStore::LoadManifestList() {
 	}
 
 	if (context.transaction_data) {
-		auto sequence_number = context.transaction_data->scan_sequence_number;
-		for (auto &alter_p : context.transaction_data->alters) {
-			for (const auto &pending_manifest : alter_p.get().GetPendingManifests()) {
-				auto manifest_list_entry =
-				    pending_manifest.CreateScanEntry(context.context, context.metadata, sequence_number);
-				auto content = pending_manifest.GetMetadata().content;
-				switch (content) {
-				case IcebergManifestContentType::DATA:
-					transaction_data_manifests.push_back(std::move(manifest_list_entry));
-					break;
-				case IcebergManifestContentType::DELETE:
-					transaction_delete_manifests.push_back(std::move(manifest_list_entry));
-					break;
-				default:
-					throw NotImplementedException("IcebergManifestContentType: %d", static_cast<uint8_t>(content));
-				}
+		for (const auto &pending : context.transaction_data->GetPendingManifests()) {
+			auto manifest_list_entry =
+			    pending.manifest.CreateScanEntry(context.context, context.metadata, pending.GetScanSequenceNumber());
+			auto content = pending.manifest.GetMetadata().content;
+			switch (content) {
+			case IcebergManifestContentType::DATA:
+				transaction_data_manifests.push_back(std::move(manifest_list_entry));
+				break;
+			case IcebergManifestContentType::DELETE:
+				transaction_delete_manifests.push_back(std::move(manifest_list_entry));
+				break;
+			default:
+				throw NotImplementedException("IcebergManifestContentType: %d", static_cast<uint8_t>(content));
 			}
-			sequence_number++;
 		}
 	}
 

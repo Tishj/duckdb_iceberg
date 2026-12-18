@@ -29,7 +29,7 @@
 #include "catalog/rest/iceberg_table_prefetch.hpp"
 #include "catalog/rest/storage/iceberg_authorization.hpp"
 #include "catalog/rest/catalog_entry/table/iceberg_table.hpp"
-#include "catalog/rest/api/iceberg_add_snapshot.hpp"
+#include "catalog/rest/transaction/iceberg_transaction_data.hpp"
 #include "catalog/rest/api/iceberg_create_table_request.hpp"
 #include "catalog/rest/api/catalog_api.hpp"
 #include "catalog/rest/api/catalog_utils.hpp"
@@ -216,10 +216,10 @@ static void CreateTableRequirements(DatabaseInstance &db, ClientContext &context
 	if (transaction_data.replaces_table) {
 		AssertRefSnapshotId requirement(transaction_data.initial_snapshot_id);
 		requirement.CreateRequirement(db, context, commit_state);
-	} else if (current_snapshot && !transaction_data.alters.empty()) {
+	} else if (current_snapshot && transaction_data.HasPendingSnapshots()) {
 		AssertRefSnapshotId requirement(current_snapshot->snapshot_id);
 		requirement.CreateRequirement(db, context, commit_state);
-	} else if (!current_snapshot && !transaction_data.alters.empty() && !has_assert_create) {
+	} else if (!current_snapshot && transaction_data.HasPendingSnapshots() && !has_assert_create) {
 		AssertRefSnapshotId requirement(nullopt);
 		requirement.CreateRequirement(db, context, commit_state);
 	}
@@ -284,13 +284,11 @@ static void VerifyDeleteRetryability(const IcebergTable &table_info,
 	}
 	//! No base snapshot: the delete targets data created in this transaction, so there is no
 	//! committed base to rebase against and nothing to verify.
-	if (!transaction_data.base_snapshot_id) {
+	auto base_snapshot_id = transaction_data.GetBaseSnapshotId();
+	if (!base_snapshot_id || !current_snapshot) {
 		return;
 	}
-	if (!current_snapshot) {
-		return;
-	}
-	auto scan_snapshot_id = *transaction_data.base_snapshot_id;
+	auto scan_snapshot_id = *base_snapshot_id;
 	auto tip_snapshot_id = current_snapshot->snapshot_id;
 
 	//! Nothing to reconcile if the tip hasn't moved since we scanned (e.g. the first attempt).
@@ -328,8 +326,9 @@ static SingleTableStagedCommit StageSingleTableCommit(DatabaseInstance &db, Iceb
 	auto current_snapshot = metadata.GetLatestSnapshot();
 	auto &transaction_data = *commit_state.table_info.transaction_data;
 	transaction_data.VerifyMergeDeletesComplete();
+	const bool has_pending_snapshots = transaction_data.HasPendingSnapshots();
 	// Nessie ignores removal of main. Without a new snapshot, it would retain the old rows under the new schema.
-	if (transaction_data.replaces_table && transaction_data.initial_snapshot_id && transaction_data.alters.empty()) {
+	if (transaction_data.replaces_table && transaction_data.initial_snapshot_id && !has_pending_snapshots) {
 		auto &properties = table_info.catalog.catalog_properties;
 		auto nessie = properties.find("nessie.is-nessie-catalog");
 		if (nessie != properties.end() && StringUtil::CIEquals(nessie->second, "true")) {
@@ -341,9 +340,9 @@ static SingleTableStagedCommit StageSingleTableCommit(DatabaseInstance &db, Iceb
 	}
 	info.retryable = transaction_data.SupportsAppendRetry();
 	info.retry_config = IcebergRetryConfig::FromTableMetadata(metadata);
-	if (!transaction_data.alters.empty()) {
+	if (has_pending_snapshots) {
 		table_info.LoadCredentials(context);
-		commit_state.LoadExistingManifests(db, std::move(transaction_data.existing_manifest_list));
+		commit_state.LoadExistingManifests(db, transaction_data.TakeExistingManifestList());
 	}
 	VerifyDeleteRetryability(commit_state.table_info, current_snapshot);
 
@@ -353,7 +352,7 @@ static SingleTableStagedCommit StageSingleTableCommit(DatabaseInstance &db, Iceb
 
 	CreateTableRequirements(db, context, commit_state, transaction_data, current_snapshot);
 
-	if (!transaction_data.alters.empty()) {
+	if (has_pending_snapshots) {
 		auto &snapshot = *commit_state.GetLatestSnapshot();
 		SetSnapshotRef set_snapshot_ref(snapshot.snapshot_id);
 		set_snapshot_ref.CreateUpdate(db, context, commit_state);
@@ -1017,22 +1016,15 @@ void IcebergTransaction::CleanupFiles() {
 				// an iceberg table schema due to type incompatabilities
 				continue;
 			}
-			auto &transaction_data = table.transaction_data;
 			//! Delete each table's files while its storage credentials are in scope.
 			vector<string> data_files;
 			unordered_set<string> seen_paths;
-			for (auto &update : transaction_data->updates) {
-				if (update->type != IcebergTableUpdateType::ADD_SNAPSHOT) {
-					continue;
-				}
-				auto &add_snapshot = update->Cast<IcebergAddSnapshot>();
-				for (const auto &manifest : add_snapshot.GetPendingManifests()) {
-					for (const auto &manifest_entry : manifest.GetEntries()) {
-						// Several deletion-vector entries can reference the same physical Puffin file.
-						const auto &path = manifest_entry.data_file.file_path;
-						if (seen_paths.insert(path).second) {
-							data_files.push_back(path);
-						}
+			for (const auto &pending : table.transaction_data->GetPendingManifests()) {
+				for (const auto &entry : pending.manifest.GetEntries()) {
+					// Include superseded entries. Several deletion vectors can share one physical Puffin file.
+					const auto &path = entry.data_file.file_path;
+					if (seen_paths.insert(path).second) {
+						data_files.push_back(path);
 					}
 				}
 			}

@@ -393,15 +393,11 @@ unique_ptr<BaseStatistics> IcebergScanPlanner::GetColumnStatistics(column_t colu
 }
 
 void IcebergScanPlanner::GetStatistics(vector<PartitionStatistics> &result) const {
+	// Manifest counts still include files invalidated by uncommitted rewrites.
 	if (GetMetadata().iceberg_version == 1 || HasInvalidatedFiles()) {
 		return;
 	}
 	annotated_lock_guard<annotated_mutex> guard(shared_state->lock);
-	auto &transaction_data = shared_state->Configuration().scan_info->transaction_data;
-	// Manifest counts still include files invalidated by uncommitted rewrites.
-	if (transaction_data && !transaction_data->manifest_deletes.IsEmpty()) {
-		return;
-	}
 	InitializeView(guard);
 	auto count = IcebergScanStatistics(data_manifests, data_manifest_matches, delete_manifests, delete_manifest_matches)
 	                 .ExactRowCount();
